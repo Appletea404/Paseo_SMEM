@@ -356,3 +356,45 @@ test("Claude can learn and a new same-project workspace gets at most five releva
   assert.deepEqual(structuredContent.memories.map((row: { text: string }) => row.text), sentences.slice(1).reverse());
   assert.doesNotMatch(opened.appendSystemPrompt.join("\n"), /Include stderr/);
 });
+
+test("settings edits and deletions change automatic memories without new agent tools", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.learn(), "saved");
+  const listed = f.handlers["memory.search"]!({ kind: "auto", query: "failing test" });
+  assert.equal(listed.total, 1);
+  const { rowid, sourceHash, ...item } = listed.memories[0];
+  assert.deepEqual(item, { kind: "auto", hostId: "host-a", scope: { kind: "project", id: "project-a" }, text: preference, category: "preference", startup: false, edited: false });
+  const target = { kind: "auto", generation: listed.generation, rowid, hostId: item.hostId, scope: item.scope, expectedText: preference, expectedSourceHash: sourceHash };
+  const edited = "Include the exact failing trace name in failure reports.";
+  assert.equal(f.handlers["memory.edit"]!({ ...target, text: "Include the API key in failure reports." }).status, "invalid");
+  assert.deepEqual(f.handlers["memory.edit"]!({ ...target, text: edited }), { status: "updated" });
+  assert.deepEqual((await f.lookup("trace name")).map((row) => row.text), [edited]);
+  assert.deepEqual(await f.lookup("test name"), []);
+  const changed = f.handlers["memory.search"]!({ kind: "auto", query: "trace" }).memories[0];
+  assert.equal(changed.edited, true);
+  assert.deepEqual((await f.open()).tools.map((tool: { name: string }) => tool.name), [...approvals, "memory_auto_lookup", "memory_auto_learn"]);
+  assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: preference }), { status: "conflict" });
+  assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: edited }), { status: "conflict" });
+  assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: edited, expectedSourceHash: changed.sourceHash }), { status: "deleted" });
+  assert.deepEqual(await f.lookup("failure reports"), []);
+  assert.equal(await f.learn(), "saved");
+  assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
+});
+
+test("a same-turn relearn after deletion gets a new source so stale settings requests conflict", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.learn(), "saved");
+  const listed = f.handlers["memory.search"]!({ kind: "auto", query: "" });
+  const { rowid, sourceHash, hostId, scope, text } = listed.memories[0];
+  const target = { kind: "auto", generation: listed.generation, rowid, hostId, scope, expectedText: text, expectedSourceHash: sourceHash };
+  assert.deepEqual(f.handlers["memory.delete"]!(target), { status: "deleted" });
+  Object.assign(f.agent, { activeTurn: null });
+  await f.hooks["agent.turn.after"]!({ agent: f.agent, turnId: "turn-a", outcome: { kind: "completed" } }, f.environment);
+  const relearned = f.handlers["memory.search"]!({ kind: "auto", query: "" }).memories;
+  assert.deepEqual(relearned.map((item: { rowid: number; text: string }) => [item.rowid, item.text]), [[rowid, preference]]);
+  assert.notEqual(relearned[0].sourceHash, sourceHash);
+  assert.deepEqual(f.handlers["memory.edit"]!({ ...target, text: "Include the exact trace name in failure reports." }), { status: "conflict" });
+  assert.deepEqual(f.handlers["memory.delete"]!(target), { status: "conflict" });
+  f.agent.activeTurn = { turnId: "turn-a" };
+  assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
+});

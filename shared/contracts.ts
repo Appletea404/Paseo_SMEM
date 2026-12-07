@@ -31,3 +31,39 @@ export const autoLearnInput = z.object({ kind: z.enum(["preference", "procedure"
 export const autoLookupInput = z.object({ query: z.string().trim().min(2).max(100) }).strict();
 export const autoMemorySavedV1 = { kind: "auto-memory-saved", version: 1, schema: z.object({}).strict() } as const;
 export const autoMemorySaved = { kind: autoMemorySavedV1.kind, version: 2, schema: z.object({ text: autoLearnInput.shape.text }).strict() } as const;
+const viewScopeSchema = z.object({ kind: z.string(), id: z.string() });
+const countSchema = z.number().int().nonnegative();
+export const memoryStatus = defineRpc({
+  name: "memory.status",
+  input: z.object({}).strict(),
+  output: z.object({
+    configuredPath: z.string().nullable(), connectedPath: z.string().nullable(), connected: z.boolean(), lastError: z.string().nullable(),
+    generation: z.string().nullable(), journalMode: z.string().nullable(), busyTimeoutMs: z.number().int(), ftsReady: z.boolean(),
+    counts: z.object({ approved: countSchema, startup: countSchema, auto: countSchema }).nullable(),
+    weekly: z.object({ runs: countSchema.nullable(), memories: countSchema.nullable(), latest: z.object({ week: z.string(), selection: z.string() }).nullable() }).nullable(),
+    autoMemory: autoSettingsSchema,
+  }),
+});
+const memoryKindSchema = z.enum(["approved", "auto"]);
+export const managedMemorySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string() }),
+  z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), sourceHash: z.string() }),
+]);
+export const memorySearch = defineRpc({
+  name: "memory.search",
+  input: z.object({ kind: memoryKindSchema, query: z.string().max(200), limit: z.number().int().min(1).max(50).optional() }).strict(),
+  output: z.object({ generation: z.string().min(1), total: countSchema, truncated: z.boolean(), memories: z.array(managedMemorySchema) }),
+});
+const target = { generation: z.string().min(1), expectedText: z.string(), expectedSourceHash: z.string().min(1) };
+const approvedTarget = z.object({ kind: z.literal("approved"), ...target, id: z.string().min(1) });
+const autoTarget = z.object({ kind: z.literal("auto"), ...target, rowid: z.number().int().positive(), hostId: z.string().min(1), scope: viewScopeSchema });
+export const memoryEdit = defineRpc({
+  name: "memory.edit",
+  input: z.discriminatedUnion("kind", [approvedTarget.extend({ text: memoryText }).strict(), autoTarget.extend({ text: memoryText }).strict()]),
+  output: z.object({ status: z.enum(["updated", "conflict", "not_found", "duplicate", "invalid"]), error: z.string().optional() }),
+});
+export const memoryDelete = defineRpc({
+  name: "memory.delete",
+  input: z.discriminatedUnion("kind", [approvedTarget.strict(), autoTarget.strict()]),
+  output: z.object({ status: z.enum(["deleted", "conflict", "not_found"]) }),
+});

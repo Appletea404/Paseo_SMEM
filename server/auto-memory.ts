@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { normalize } from "node:path";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { autoLearnInput, autoLookupInput, autoMemorySaved } from "../shared/contracts.ts";
@@ -57,11 +57,11 @@ async function currentInteraction(paseo: Paseo, agentId: string, provider: strin
   return { context, local, snapshot, page, user, turn };
 }
 
-function normalized(text: string) {
+export function normalized(text: string) {
   return text.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 }
 
-function safeText(text: string) {
+export function safeText(text: string) {
   const plain = text.normalize("NFKC");
   return text.length <= 320 && !/[\p{C}\p{Zl}\p{Zp}<>]/u.test(plain) &&
     !/\b(?:password|passphrase|secret|private[ _-]?key|api[ _-]?key|bearer|credential|token)\b|비밀번호|인증\s*토큰|개인\s*키|주민등록/i.test(plain) &&
@@ -146,7 +146,7 @@ export function autoTools(memory: MemoryService, configPath: string) {
       refs.push(verified);
     } else if (mentionsCommand) return "skipped";
     const scope = candidate.scope === "host" ? { kind: "host", id: context.serverId } : local;
-    const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs });
+    const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
     const status = memory.saveAuto(context.serverId, scope, kind, candidate.text, normalized(candidate.text), source);
     if (status === "saved") {
       try {

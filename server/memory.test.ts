@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { MemoryService } from "./memory.ts";
+import { normalized } from "./auto-memory.ts";
 import { findSource, sameContext, scopeId, sources } from "./context.ts";
 import { proposeInput } from "../shared/contracts.ts";
 import { z } from "zod";
@@ -250,4 +251,277 @@ test("native permission hooks connect confirmed selections to one transaction", 
     check.close();
     assert.equal(appendCalls, 0);
   } finally { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+const host = { kind: "host" as const, id: "host-a" };
+const evidence = [{ candidateId: "a", requestId: "request", stage: "answer", fingerprint: "fingerprint" }];
+
+function withService(run: (service: MemoryService, path: string, dir: string) => void) {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const service = new MemoryService();
+  try { run(service, join(dir, "memory.sqlite"), dir); } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+function approve(service: MemoryService, text: string, confirmationId: string) {
+  const candidate = { id: "a", text, scope: host };
+  const p = service.propose(context, source, [candidate]);
+  service.confirm("agent", p.id, 1, confirmationId, [candidate], context, evidence);
+  return service.search("approved", "").memories.find((item) => item.text === text)!;
+}
+
+function checkIndexes(path: string) {
+  const db = new DatabaseSync(path);
+  try { for (const fts of ["memories_fts", "auto_memories_fts"]) db.prepare(`INSERT INTO ${fts}(${fts}, rank) VALUES ('integrity-check', 1)`).run(); }
+  finally { db.close(); }
+}
+
+test("a legacy database gains search indexes and WAL without changing stored rows", () => withService((service, path) => {
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`CREATE TABLE confirmations (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    CREATE TABLE memories (id TEXT PRIMARY KEY, text TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, source TEXT NOT NULL, confirmation_id TEXT NOT NULL);
+    CREATE TABLE auto_memories (host_id TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, kind TEXT NOT NULL,
+      text TEXT NOT NULL, normalized TEXT NOT NULL, source TEXT NOT NULL, UNIQUE (host_id, scope_kind, scope_id, normalized))`);
+  legacy.prepare("INSERT INTO confirmations VALUES (?, ?)").run("legacy-id", "{}");
+  legacy.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("legacy", "Legacy approved entry", "host", "host-a", "legacy source", "legacy-id");
+  legacy.prepare("INSERT INTO auto_memories VALUES (?, ?, ?, ?, ?, ?, ?)").run("host-a", "project", "project-a", "preference", "Legacy automatic entry", "legacy automatic entry", "{}");
+  legacy.close();
+  service.configure(path);
+  assert.deepEqual(service.lookup([host]), [{ id: "legacy", text: "Legacy approved entry", scope: host, source: "legacy source" }]);
+  assert.deepEqual(service.search("approved", "approved entry").memories.map((item) => item.text), ["Legacy approved entry"]);
+  assert.deepEqual(service.lookupAuto("host-a", { kind: "project", id: "project-a" }, "automatic").map((row) => ({ ...row })), [{ text: "Legacy automatic entry", kind: "preference", scope: "project" }]);
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(reader.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+    assert.ok(reader.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'memories_scope_idx'").get());
+    assert.equal(reader.prepare("SELECT count(*) AS n FROM memories_fts WHERE memories_fts MATCH ?").get('"Legacy"')?.n, 1);
+    assert.equal(reader.prepare("SELECT count(*) AS n FROM auto_memories_fts WHERE auto_memories_fts MATCH ?").get('"legacy"')?.n, 1);
+  } finally { reader.close(); }
+  checkIndexes(path);
+  service.configure(path);
+  const second = new MemoryService();
+  try { second.configure(path); } finally { second.close(); }
+  assert.equal(service.search("approved", "Legacy").total, 1);
+  assert.equal(service.search("auto", "Legacy").total, 1);
+  checkIndexes(path);
+  assert.equal(service.status({ configuredPath: path, lastError: null, autoMemory: { learn: false, use: false } }).journalMode, "wal");
+}));
+
+test("searches require every word with short, case, width, quote and supplementary-plane inputs", () => withService((service, path) => {
+  service.configure(path);
+  const texts = ["한글 검색 테스트", "ABC upper case", "ＡＢＣ 전각 문자", `quote "x" it's *star* -dash key:value`, "😀😀😀 emoji", "alpha begins here and the far end has omega"];
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("INSERT INTO confirmations VALUES (?, ?)").run("c", "{}");
+    texts.forEach((text, i) => db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run(`m${i}`, text, "host", "host-a", "legacy", "c"));
+  } finally { db.close(); }
+  const found = (query: string) => service.search("approved", query).memories.map((item) => texts.indexOf(item.text)).sort();
+  for (const [query, expected] of [["검색", [0]], ["한글 테스트", [0]], ["검색테", []], ["abc", [1]], ["AB", [1]], ["ABC AB", [1]], ["ab cas", [1]],
+    ["ＡＢＣ", [2]], ["전각", [2]], ['"x"', [3]], ["it's", [3]], ["*star*", [3]], ["-dash", [3]], ["key:value", [3]], ['"', [3]], [":", [3]], ["'", [3]],
+    ["😀😀😀", [4]], ["😀😀", [4]], ["😀", [4]], ["alpha omega", [5]], ["omega alpha", [5]], ["alpha zzz", []], ["", [0, 1, 2, 3, 4, 5]]] as const) {
+    assert.deepEqual(found(query), expected, query);
+  }
+  const page = service.search("approved", "", 2);
+  assert.deepEqual({ total: page.total, truncated: page.truncated, texts: page.memories.map((item) => item.text) }, { total: 6, truncated: true, texts: [texts[5], texts[4]] });
+  service.saveAuto("host-a", { kind: "project", id: "p" }, "preference", "Use ＡＢＣ format for logs.", normalized("Use ＡＢＣ format for logs."), "{}");
+  for (const query of ["ＡＢＣ", "abc", "Ab", "FORMAT logs"]) assert.equal(service.search("auto", query).total, 1, query);
+  assert.equal(service.search("auto", "format zzz").total, 0);
+  checkIndexes(path);
+}));
+
+test("automatic lookup keeps local-first newest order and the five-entry limit", () => withService((service, path) => {
+  service.configure(path);
+  const local = { kind: "project", id: "p" };
+  const save = (scope: { kind: string; id: string }, text: string) => service.saveAuto("host-a", scope, "preference", text, normalized(text), "{}");
+  for (const n of [1, 2, 3, 4]) save(local, `Include item ${n} in failure reports.`);
+  for (const n of [1, 2, 3]) save({ kind: "host", id: "host-a" }, `Include host ${n} in failure reports.`);
+  save({ kind: "project", id: "q" }, "Include other project in failure reports.");
+  assert.deepEqual(service.lookupAuto("host-a", local, "failure reports").map((row) => ({ ...row })), [4, 3, 2, 1].map((n) => ({ text: `Include item ${n} in failure reports.`, kind: "preference", scope: "project" }))
+    .concat({ text: "Include host 3 in failure reports.", kind: "preference", scope: "host" }));
+  assert.deepEqual(service.lookupAuto("host-a", local, "HOST reports").map((row) => row.text), [3, 2, 1].map((n) => `Include host ${n} in failure reports.`));
+  assert.deepEqual(service.lookupAuto("host-a", local, "in 2").map((row) => row.text), ["Include item 2 in failure reports.", "Include host 2 in failure reports."]);
+  assert.deepEqual(service.lookupAuto("host-b", local, "failure"), []);
+}));
+
+test("editing an approved memory excludes it from startup and keeps one original source", () => withService((service, path) => {
+  service.configure(path);
+  const item = approve(service, "Report the failing test name.", "c1");
+  if (item.kind !== "approved") return assert.fail("approved memory expected");
+  assert.deepEqual([item.startup, item.edited], [true, false]);
+  assert.deepEqual(service.startupInstructions("host-a"), ["Report the failing test name."]);
+  const original = service.lookup([host])[0]!.source;
+  const target = { generation: service.search("approved", "").generation, id: item.id, expectedText: item.text, expectedSourceHash: item.sourceHash };
+  assert.deepEqual(service.editApproved(target, "Report the failing trace name."), { status: "updated" });
+  assert.deepEqual(service.lookup([host]).map((row) => row.text), ["Report the failing trace name."]);
+  assert.deepEqual(service.startupInstructions("host-a"), []);
+  assert.deepEqual(service.search("approved", "trace").memories.map((row) => [row.text, row.startup, row.edited]), [["Report the failing trace name.", false, true]]);
+  assert.equal(service.search("approved", "test name").total, 0);
+  assert.deepEqual(JSON.parse(service.lookup([host])[0]!.source), { format: "paseo-smem-source", version: 3, verification: "settings-edit", original });
+  const once = service.search("approved", "trace").memories[0]!;
+  assert.deepEqual(service.editApproved({ ...target, expectedText: once.text, expectedSourceHash: once.sourceHash }, "Report the trace id."), { status: "updated" });
+  assert.equal(JSON.parse(service.lookup([host])[0]!.source).original, original);
+  assert.deepEqual(service.editApproved(target, "stale"), { status: "conflict" });
+  const db = new DatabaseSync(path);
+  try { db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("legacy", "Legacy text", "host", "host-a", "legacy source", "c1"); } finally { db.close(); }
+  const legacyItem = service.search("approved", "Legacy").memories[0]!;
+  assert.deepEqual(service.editApproved({ ...target, id: "legacy", expectedText: "Legacy text", expectedSourceHash: legacyItem.sourceHash }, "Legacy edited"), { status: "updated" });
+  const legacy = service.lookup([host]).find((row) => row.id === "legacy")!;
+  assert.equal(JSON.parse(legacy.source).original, "legacy source");
+  assert.deepEqual(service.editApproved({ ...target, id: "missing" }, "x"), { status: "not_found" });
+  checkIndexes(path);
+}));
+
+test("editing an automatic memory updates normalized search text and rejects unsafe or duplicate text", () => withService((service, path) => {
+  service.configure(path);
+  const scope = { kind: "project", id: "p" };
+  const save = (text: string) => service.saveAuto("host-a", scope, "preference", text, normalized(text), JSON.stringify({ format: "paseo-smem-auto", version: 1, refs: [] }));
+  save("Include failing test names in reports.");
+  save("Keep summaries brief.");
+  const page = service.search("auto", "failing");
+  const item = page.memories[0]!;
+  if (item.kind !== "auto") return assert.fail("automatic memory expected");
+  const target = { generation: page.generation, rowid: item.rowid, hostId: item.hostId, scope: item.scope, expectedText: item.text, expectedSourceHash: item.sourceHash };
+  assert.equal(service.editAuto(target, "Use the password in reports.").status, "invalid");
+  assert.deepEqual(service.editAuto(target, "Include trace IDs in reports."), { status: "updated" });
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT normalized, source FROM auto_memories WHERE rowid = ?").get(item.rowid)!;
+    assert.equal(row.normalized, "include trace ids in reports.");
+    assert.deepEqual(JSON.parse(String(row.source)), { format: "paseo-smem-auto", version: 2, verification: "settings-edit", original: JSON.stringify({ format: "paseo-smem-auto", version: 1, refs: [] }) });
+  } finally { db.close(); }
+  assert.deepEqual(service.lookupAuto("host-a", scope, "trace ids").map((row) => row.text), ["Include trace IDs in reports."]);
+  assert.deepEqual(service.lookupAuto("host-a", scope, "failing"), []);
+  const edited = { ...target, expectedText: "Include trace IDs in reports.", expectedSourceHash: service.search("auto", "trace").memories[0]!.sourceHash };
+  assert.deepEqual(service.editAuto(edited, "INCLUDE  trace ids in reports."), { status: "updated" });
+  const other = service.search("auto", "brief").memories[0]!;
+  if (other.kind !== "auto") return assert.fail("automatic memory expected");
+  assert.deepEqual(service.editAuto({ ...target, rowid: other.rowid, expectedText: other.text, expectedSourceHash: other.sourceHash }, "Include trace IDs in reports."), { status: "duplicate" });
+  assert.deepEqual(service.search("auto", "").memories.map((row) => [row.text, row.edited]), [["Keep summaries brief.", false], ["INCLUDE  trace ids in reports.", true]]);
+  checkIndexes(path);
+}));
+
+test("deletion keeps confirmations, prevents restoration and rejects stale targets", () => withService((service, path) => {
+  service.configure(path);
+  const candidate = { id: "a", text: "Delete me.", scope: host };
+  const p = service.propose(context, source, [candidate]);
+  service.confirm("agent", p.id, 1, "c1", [candidate], context, evidence);
+  const page = service.search("approved", "");
+  const item = page.memories[0]!;
+  if (item.kind !== "approved") return assert.fail("approved memory expected");
+  const target = { generation: page.generation, id: item.id, expectedText: item.text, expectedSourceHash: item.sourceHash };
+  assert.deepEqual(service.deleteApproved({ ...target, expectedText: "other" }), { status: "conflict" });
+  assert.deepEqual(service.deleteApproved(target), { status: "deleted" });
+  assert.deepEqual(service.deleteApproved(target), { status: "not_found" });
+  assert.deepEqual(service.lookup([host]), []);
+  assert.equal(service.confirm("agent", p.id, 1, "c1", [candidate], context, evidence), 1);
+  assert.deepEqual(service.lookup([host]), []);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { assert.equal(db.prepare("SELECT count(*) AS n FROM confirmations").get()?.n, 1); } finally { db.close(); }
+
+  const scope = { kind: "project", id: "p" };
+  const save = (text: string, origin = "{}") => service.saveAuto("host-a", scope, "preference", text, normalized(text), origin);
+  save("First automatic memory.");
+  save("Second automatic memory.", JSON.stringify({ turnId: "turn-1" }));
+  const autos = service.search("auto", "second");
+  const second = autos.memories[0]!;
+  if (second.kind !== "auto") return assert.fail("automatic memory expected");
+  const stale = { generation: autos.generation, rowid: second.rowid, hostId: second.hostId, scope: second.scope, expectedText: second.text, expectedSourceHash: second.sourceHash };
+  assert.deepEqual(service.deleteAuto({ ...stale, hostId: "host-b" }), { status: "not_found" });
+  assert.deepEqual(service.deleteAuto(stale), { status: "deleted" });
+  assert.equal(save("Second automatic memory.", JSON.stringify({ turnId: "turn-2" })), "saved");
+  const relearned = service.search("auto", "second");
+  const again = relearned.memories[0]!;
+  if (again.kind !== "auto") return assert.fail("automatic memory expected");
+  assert.deepEqual([again.rowid, again.text, relearned.generation], [second.rowid, second.text, autos.generation]);
+  assert.deepEqual(service.deleteAuto(stale), { status: "conflict" });
+  assert.deepEqual(service.editAuto(stale, "Changed automatic memory."), { status: "conflict" });
+  const fresh = { ...stale, expectedSourceHash: again.sourceHash };
+  const reopened = new MemoryService();
+  try {
+    reopened.configure(path);
+    assert.deepEqual(reopened.deleteAuto(fresh), { status: "conflict" });
+    assert.deepEqual(reopened.editAuto(fresh, "Changed automatic memory."), { status: "conflict" });
+    service.configure(path);
+    assert.deepEqual(service.deleteAuto(fresh), { status: "conflict" });
+    assert.deepEqual(reopened.deleteAuto({ ...fresh, generation: reopened.search("auto", "").generation }), { status: "deleted" });
+  } finally { reopened.close(); }
+  checkIndexes(path);
+}));
+
+test("a rejected WAL switch keeps the existing database and skips the ready callback", () => withService((service, path, dir) => {
+  service.configure(path);
+  approve(service, "Kept entry", "c1");
+  const prepare = DatabaseSync.prototype.prepare;
+  let ready = false;
+  DatabaseSync.prototype.prepare = function (this: DatabaseSync, sql: string) {
+    return prepare.call(this, sql === "PRAGMA journal_mode = WAL" ? "SELECT 'delete' AS journal_mode" : sql);
+  };
+  try { assert.throws(() => service.configure(join(dir, "other.sqlite"), () => { ready = true; }), /WAL mode could not be enabled \(journal_mode=delete\)/); }
+  finally { DatabaseSync.prototype.prepare = prepare; }
+  assert.equal(ready, false);
+  assert.deepEqual(service.lookup([host]).map((row) => row.text), ["Kept entry"]);
+  assert.equal(service.status({ configuredPath: null, lastError: null, autoMemory: { learn: false, use: false } }).connectedPath, path);
+}));
+
+test("approved short words fold non-ASCII case like the trigram index", () => withService((service, path) => {
+  service.configure(path);
+  approve(service, "ÉCOLE 테스트", "c1");
+  approve(service, "ΦΩΣ 테스트", "c2");
+  for (const query of ["éco", "école", "éc", "ÉC", "é"]) assert.deepEqual(service.search("approved", query).memories.map((item) => item.text), ["ÉCOLE 테스트"], query);
+  for (const query of ["φωσ", "ΦΩΣ", "ωσ", "ΩΣ"]) assert.deepEqual(service.search("approved", query).memories.map((item) => item.text), ["ΦΩΣ 테스트"], query);
+  assert.equal(service.search("approved", "éx").total, 0);
+}));
+
+test("status reports unconfigured, failed reopen, connected and weekly table states", () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const configPath = join(dir, "settings.json");
+  const path = join(dir, "memory.sqlite");
+  const handlers: Record<string, (...args: any[]) => any> = {};
+  const server = { addHook: () => {}, handle: (contract: { name: string }, fn: (...args: any[]) => any) => { handlers[contract.name] = fn; } } as unknown as PluginServerContext;
+  let cleanup = contributeMemory(server, configPath);
+  try {
+    assert.deepEqual(handlers["memory.status"]!({}), { configuredPath: null, lastError: null, autoMemory: { learn: false, use: false }, connectedPath: null, connected: false,
+      generation: null, journalMode: null, busyTimeoutMs: 3000, ftsReady: false, counts: null, weekly: null });
+    cleanup();
+    writeFileSync(configPath, JSON.stringify({ databasePath: join(dir, "missing.sqlite"), autoMemory: { learn: true, use: false } }));
+    cleanup = contributeMemory(server, configPath);
+    const failed = handlers["memory.status"]!({});
+    assert.deepEqual([failed.connected, failed.configuredPath, failed.autoMemory], [false, join(dir, "missing.sqlite"), { learn: true, use: false }]);
+    assert.match(failed.lastError, /ENOENT|no such file/i);
+    handlers["memory.database"]!({ path });
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("INSERT INTO confirmations VALUES (?, ?)").run("c", "{}");
+      const insert = db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)");
+      insert.run("startup", "Startup entry", "host", "host-a", JSON.stringify({ verification: "native-question-response", evidence: ["e"] }), "c");
+      insert.run("plain", "Plain entry", "project", "project-a", "legacy", "c");
+    } finally { db.close(); }
+    const connected = handlers["memory.status"]!({});
+    assert.match(connected.generation, /^[0-9a-f-]{36}$/);
+    assert.deepEqual({ ...connected }, { configuredPath: path, lastError: null, autoMemory: { learn: true, use: false }, connectedPath: path, connected: true, generation: connected.generation,
+      journalMode: "wal", busyTimeoutMs: 3000, ftsReady: true, counts: { approved: 2, startup: 1, auto: 0 }, weekly: { runs: null, memories: null, latest: null } });
+    const weekly = new DatabaseSync(path);
+    try {
+      weekly.exec(`CREATE TABLE weekly_review_runs (week TEXT PRIMARY KEY, scanned_at_ms INTEGER NOT NULL, notes_read INTEGER NOT NULL, saved INTEGER NOT NULL, selection TEXT NOT NULL);
+        CREATE TABLE weekly_memories (id TEXT PRIMARY KEY, week TEXT NOT NULL, text TEXT NOT NULL, source_path TEXT NOT NULL, source_hash TEXT NOT NULL);
+        INSERT INTO weekly_review_runs VALUES ('2026-11-30', 1, 2, 0, 'criteria_unset'), ('2026-12-07', 3, 4, 1, 'applied');
+        INSERT INTO weekly_memories VALUES ('w', '2026-12-07', 'Weekly entry', 'Report/a.md', 'hash')`);
+    } finally { weekly.close(); }
+    assert.deepEqual(handlers["memory.status"]!({}).weekly, { runs: 2, memories: 1, latest: { week: "2026-12-07", selection: "applied" } });
+    const listed = handlers["memory.search"]!({ kind: "approved", query: "entry" });
+    assert.equal(listed.total, 2);
+    const [startup, plain] = ["startup", "plain"].map((id) => listed.memories.find((item: { id: string }) => item.id === id));
+    assert.deepEqual(handlers["memory.edit"]!({ kind: "approved", generation: listed.generation, id: "startup", expectedText: startup.text, expectedSourceHash: startup.sourceHash, text: "Edited entry" }), { status: "updated" });
+    assert.deepEqual(handlers["memory.status"]!({}).counts, { approved: 2, startup: 0, auto: 0 });
+    assert.deepEqual(handlers["memory.delete"]!({ kind: "approved", generation: listed.generation, id: "plain", expectedText: "Plain entry", expectedSourceHash: plain.sourceHash }), { status: "deleted" });
+    assert.equal(handlers["memory.search"]!({ kind: "approved", query: "" }).total, 1);
+    writeFileSync(configPath, "{ broken");
+    const unreadable = handlers["memory.status"]!({});
+    assert.deepEqual([unreadable.connected, unreadable.connectedPath, unreadable.configuredPath, unreadable.autoMemory], [true, path, null, { learn: false, use: false }]);
+    assert.match(unreadable.lastError, /Settings file could not be read/);
+    cleanup();
+    cleanup = contributeMemory(server, configPath);
+    const broken = handlers["memory.status"]!({});
+    assert.deepEqual([broken.connected, broken.configuredPath, broken.counts], [false, null, null]);
+    assert.match(broken.lastError, /Settings file could not be read/);
+  } finally { cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });

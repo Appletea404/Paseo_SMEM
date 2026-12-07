@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, memoriesSchema, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, memoriesSchema, memoryDelete, memoryEdit, memorySearch, memoryStatus, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
 import { autoEligible, autoTools, readAutoSettings } from "./server/auto-memory.ts";
 import { MemoryService } from "./server/memory.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
@@ -20,6 +20,7 @@ export default function contribute(server: PluginServerContext) {
 export function contributeMemory(server: PluginServerContext, configPath: string) {
   const memory = new MemoryService();
   const automatic = autoTools(memory, configPath);
+  let lastError: string | null = null;
   try {
     const { databasePath } = readRuntimeConfig(configPath);
     if (databasePath) {
@@ -27,7 +28,8 @@ export function contributeMemory(server: PluginServerContext, configPath: string
       memory.configure(databasePath);
       console.info("[paseo-smem] restored configured SQLite connection");
     }
-  } catch {
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error);
     console.warn("[paseo-smem] configured database could not be reopened");
   }
   const review = new NativeReview<Environment>(async (input, environment) => {
@@ -128,6 +130,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
   server.handle(setDatabase, ({ path }) => {
     const config = readRuntimeConfig(configPath);
     memory.configure(path, () => writeRuntimeConfig(configPath, { ...config, databasePath: path }));
+    lastError = null;
     return { configured: true };
   });
   server.handle(autoSettings, (changes) => {
@@ -138,5 +141,16 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     writeRuntimeConfig(configPath, { ...config, autoMemory: updated });
     return updated;
   });
+  server.handle(memoryStatus, () => {
+    try {
+      const config = readRuntimeConfig(configPath);
+      return memory.status({ configuredPath: config.databasePath ?? null, lastError, autoMemory: config.autoMemory ?? { learn: false, use: false } });
+    } catch (error) {
+      return memory.status({ configuredPath: null, lastError: `Settings file could not be read: ${error instanceof Error ? error.message : String(error)}`, autoMemory: { learn: false, use: false } });
+    }
+  });
+  server.handle(memorySearch, ({ kind, query, limit }) => memory.search(kind, query, limit));
+  server.handle(memoryEdit, (input) => input.kind === "approved" ? memory.editApproved(input, input.text) : memory.editAuto(input, input.text));
+  server.handle(memoryDelete, (input) => input.kind === "approved" ? memory.deleteApproved(input) : memory.deleteAuto(input));
   return () => memory.close();
 }
