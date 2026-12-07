@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { MemoryService } from "./memory.ts";
 import { normalized } from "./auto-memory.ts";
 import { findSource, sameContext, scopeId, sources } from "./context.ts";
-import { proposeInput } from "../shared/contracts.ts";
+import { lookupInput, memoryCreate, proposeInput } from "../shared/contracts.ts";
 import { z } from "zod";
 import { contributeMemory } from "../index.server.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -43,20 +43,20 @@ test("selection, cancellation, scope filtering and confirmation identity", () =>
     const p = service.propose(context, source, candidates);
     assert.throws(() => service.lookup([project]), /not been configured/);
     service.configure(join(dir, "memory.sqlite"));
-    assert.deepEqual(service.lookup([project]), []);
+    assert.deepEqual(service.lookup([project]).memories, []);
     const edited = [{ ...candidates[0]!, text: "user edited" }];
     assert.equal(service.confirm("agent", p.id, 1, "confirmation-1", edited, context), 1);
     assert.equal(service.cancel("agent", p.id, 1), false);
     assert.equal(service.confirm("agent", p.id, 1, "confirmation-1", edited, context), 1);
     assert.throws(() => service.confirm("agent", p.id, 1, "confirmation-1", candidates, context), /different content/);
-    assert.equal(service.lookup([project])[0]?.text, "user edited");
-    assert.deepEqual(service.lookup([host]), []);
-    assert.deepEqual(service.lookup([{ kind: "project", id: "project-b" }]), []);
+    assert.equal(service.lookup([project]).memories[0]?.text, "user edited");
+    assert.deepEqual(service.lookup([host]).memories, []);
+    assert.deepEqual(service.lookup([{ kind: "project", id: "project-b" }]).memories, []);
     const canceled = service.propose(context, source, candidates);
     assert.equal(service.cancel("agent", canceled.id, 1), true);
     assert.equal(service.cancel("agent", canceled.id, 1), false);
     assert.throws(() => service.confirm("agent", canceled.id, 1, "confirmation-2", candidates, context), /unavailable/);
-    assert.equal(service.lookup([project]).length, 1);
+    assert.equal(service.lookup([project]).memories.length, 1);
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -74,7 +74,7 @@ test("failed initialization leaves the existing database available", () => {
     db.exec("CREATE TABLE other (id INTEGER); CREATE INDEX confirmations ON other(id)");
     db.close();
     assert.throws(() => service.configure(broken));
-    assert.equal(service.lookup([scope])[0]?.text, "kept");
+    assert.equal(service.lookup([scope]).memories[0]?.text, "kept");
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -91,7 +91,7 @@ test("a database failure rolls back the complete confirmation", () => {
     const candidates = [{ id: "a", text: "first", scope }, { id: "b", text: "reject", scope }];
     const p = service.propose(context, source, candidates);
     assert.throws(() => service.confirm("agent", p.id, 1, "atomic", candidates, context));
-    assert.deepEqual(service.lookup([scope]), []);
+    assert.deepEqual(service.lookup([scope]).memories, []);
     assert.equal(service.confirm("agent", p.id, 1, "atomic", [candidates[0]!], context), 1);
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -105,7 +105,7 @@ test("invalid selection does not partially save", () => {
     const candidate = { id: "a", text: "one", scope };
     const p = service.propose(context, source, [candidate]);
     assert.throws(() => service.confirm("agent", p.id, 1, "bad", [candidate, { ...candidate, id: "missing" }], context));
-    assert.deepEqual(service.lookup([scope]), []);
+    assert.deepEqual(service.lookup([scope]).memories, []);
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -142,10 +142,10 @@ test("scope and context changes cannot redirect a proposal", () => {
     const p = service.propose(context, source, [candidate]);
     assert.throws(() => service.confirm("agent", p.id, 1, "id", [candidate], { ...context, projectId: "other" }), /context/);
     assert.throws(() => service.confirm("agent", p.id, 1, "id", [{ ...candidate, scope: { ...candidate.scope, id: "other" } }], context), /scope/);
-    assert.deepEqual(service.lookup([candidate.scope]), []);
+    assert.deepEqual(service.lookup([candidate.scope]).memories, []);
     const edited = { ...candidate, text: "  edited exactly  ", scope: { kind: "host" as const, id: "host-a" } };
     service.confirm("agent", p.id, 1, "id", [edited], context);
-    const stored = service.lookup([edited.scope])[0]!;
+    const stored = service.lookup([edited.scope]).memories[0]!;
     assert.equal(stored.text, edited.text);
     assert.equal(JSON.parse(stored.source).version, 1);
     assert.equal(stored.source.includes("example"), false);
@@ -164,7 +164,7 @@ test("legacy source and confirmation payload remain unchanged", () => {
     db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("old-memory", "old", "host", "host-a", "legacy source", "legacy-id");
     db.close();
     assert.equal(service.confirmed("agent", "old-proposal", 1, "legacy-id", selected), true);
-    assert.equal(service.lookup([selected[0]!.scope])[0]!.source, "legacy source");
+    assert.equal(service.lookup([selected[0]!.scope]).memories[0]!.source, "legacy source");
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -286,7 +286,7 @@ test("a legacy database gains search indexes and WAL without changing stored row
   legacy.prepare("INSERT INTO auto_memories VALUES (?, ?, ?, ?, ?, ?, ?)").run("host-a", "project", "project-a", "preference", "Legacy automatic entry", "legacy automatic entry", "{}");
   legacy.close();
   service.configure(path);
-  assert.deepEqual(service.lookup([host]), [{ id: "legacy", text: "Legacy approved entry", scope: host, source: "legacy source" }]);
+  assert.deepEqual(service.lookup([host]).memories, [{ id: "legacy", text: "Legacy approved entry", scope: host, source: "legacy source" }]);
   assert.deepEqual(service.search("approved", "approved entry").memories.map((item) => item.text), ["Legacy approved entry"]);
   assert.deepEqual(service.lookupAuto("host-a", { kind: "project", id: "project-a" }, "automatic").map((row) => ({ ...row })), [{ text: "Legacy automatic entry", kind: "preference", scope: "project" }]);
   const reader = new DatabaseSync(path, { readOnly: true });
@@ -348,23 +348,23 @@ test("editing an approved memory excludes it from startup and keeps one original
   if (item.kind !== "approved") return assert.fail("approved memory expected");
   assert.deepEqual([item.startup, item.edited], [true, false]);
   assert.deepEqual(service.startupInstructions("host-a"), ["Report the failing test name."]);
-  const original = service.lookup([host])[0]!.source;
+  const original = service.lookup([host]).memories[0]!.source;
   const target = { generation: service.search("approved", "").generation, id: item.id, expectedText: item.text, expectedSourceHash: item.sourceHash };
   assert.deepEqual(service.editApproved(target, "Report the failing trace name."), { status: "updated" });
-  assert.deepEqual(service.lookup([host]).map((row) => row.text), ["Report the failing trace name."]);
+  assert.deepEqual(service.lookup([host]).memories.map((row) => row.text), ["Report the failing trace name."]);
   assert.deepEqual(service.startupInstructions("host-a"), []);
   assert.deepEqual(service.search("approved", "trace").memories.map((row) => [row.text, row.startup, row.edited]), [["Report the failing trace name.", false, true]]);
   assert.equal(service.search("approved", "test name").total, 0);
-  assert.deepEqual(JSON.parse(service.lookup([host])[0]!.source), { format: "paseo-smem-source", version: 3, verification: "settings-edit", original });
+  assert.deepEqual(JSON.parse(service.lookup([host]).memories[0]!.source), { format: "paseo-smem-source", version: 3, verification: "settings-edit", original });
   const once = service.search("approved", "trace").memories[0]!;
   assert.deepEqual(service.editApproved({ ...target, expectedText: once.text, expectedSourceHash: once.sourceHash }, "Report the trace id."), { status: "updated" });
-  assert.equal(JSON.parse(service.lookup([host])[0]!.source).original, original);
+  assert.equal(JSON.parse(service.lookup([host]).memories[0]!.source).original, original);
   assert.deepEqual(service.editApproved(target, "stale"), { status: "conflict" });
   const db = new DatabaseSync(path);
   try { db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("legacy", "Legacy text", "host", "host-a", "legacy source", "c1"); } finally { db.close(); }
   const legacyItem = service.search("approved", "Legacy").memories[0]!;
   assert.deepEqual(service.editApproved({ ...target, id: "legacy", expectedText: "Legacy text", expectedSourceHash: legacyItem.sourceHash }, "Legacy edited"), { status: "updated" });
-  const legacy = service.lookup([host]).find((row) => row.id === "legacy")!;
+  const legacy = service.lookup([host]).memories.find((row) => row.id === "legacy")!;
   assert.equal(JSON.parse(legacy.source).original, "legacy source");
   assert.deepEqual(service.editApproved({ ...target, id: "missing" }, "x"), { status: "not_found" });
   checkIndexes(path);
@@ -411,9 +411,9 @@ test("deletion keeps confirmations, prevents restoration and rejects stale targe
   assert.deepEqual(service.deleteApproved({ ...target, expectedText: "other" }), { status: "conflict" });
   assert.deepEqual(service.deleteApproved(target), { status: "deleted" });
   assert.deepEqual(service.deleteApproved(target), { status: "not_found" });
-  assert.deepEqual(service.lookup([host]), []);
+  assert.deepEqual(service.lookup([host]).memories, []);
   assert.equal(service.confirm("agent", p.id, 1, "c1", [candidate], context, evidence), 1);
-  assert.deepEqual(service.lookup([host]), []);
+  assert.deepEqual(service.lookup([host]).memories, []);
   const db = new DatabaseSync(path, { readOnly: true });
   try { assert.equal(db.prepare("SELECT count(*) AS n FROM confirmations").get()?.n, 1); } finally { db.close(); }
 
@@ -458,7 +458,7 @@ test("a rejected WAL switch keeps the existing database and skips the ready call
   try { assert.throws(() => service.configure(join(dir, "other.sqlite"), () => { ready = true; }), /WAL mode could not be enabled \(journal_mode=delete\)/); }
   finally { DatabaseSync.prototype.prepare = prepare; }
   assert.equal(ready, false);
-  assert.deepEqual(service.lookup([host]).map((row) => row.text), ["Kept entry"]);
+  assert.deepEqual(service.lookup([host]).memories.map((row) => row.text), ["Kept entry"]);
   assert.equal(service.status({ configuredPath: null, lastError: null, autoMemory: { learn: false, use: false } }).connectedPath, path);
 }));
 
@@ -498,7 +498,7 @@ test("status reports unconfigured, failed reopen, connected and weekly table sta
     const connected = handlers["memory.status"]!({});
     assert.match(connected.generation, /^[0-9a-f-]{36}$/);
     assert.deepEqual({ ...connected }, { configuredPath: path, lastError: null, autoMemory: { learn: true, use: false }, connectedPath: path, connected: true, generation: connected.generation,
-      journalMode: "wal", busyTimeoutMs: 3000, ftsReady: true, counts: { approved: 2, startup: 1, auto: 0 }, weekly: { runs: null, memories: null, latest: null } });
+      journalMode: "wal", busyTimeoutMs: 3000, ftsReady: true, counts: { approved: 2, startup: 1, pinned: 0, auto: 0 }, weekly: { runs: null, memories: null, latest: null } });
     const weekly = new DatabaseSync(path);
     try {
       weekly.exec(`CREATE TABLE weekly_review_runs (week TEXT PRIMARY KEY, scanned_at_ms INTEGER NOT NULL, notes_read INTEGER NOT NULL, saved INTEGER NOT NULL, selection TEXT NOT NULL);
@@ -511,7 +511,7 @@ test("status reports unconfigured, failed reopen, connected and weekly table sta
     assert.equal(listed.total, 2);
     const [startup, plain] = ["startup", "plain"].map((id) => listed.memories.find((item: { id: string }) => item.id === id));
     assert.deepEqual(handlers["memory.edit"]!({ kind: "approved", generation: listed.generation, id: "startup", expectedText: startup.text, expectedSourceHash: startup.sourceHash, text: "Edited entry" }), { status: "updated" });
-    assert.deepEqual(handlers["memory.status"]!({}).counts, { approved: 2, startup: 0, auto: 0 });
+    assert.deepEqual(handlers["memory.status"]!({}).counts, { approved: 2, startup: 0, pinned: 0, auto: 0 });
     assert.deepEqual(handlers["memory.delete"]!({ kind: "approved", generation: listed.generation, id: "plain", expectedText: "Plain entry", expectedSourceHash: plain.sourceHash }), { status: "deleted" });
     assert.equal(handlers["memory.search"]!({ kind: "approved", query: "" }).total, 1);
     writeFileSync(configPath, "{ broken");
@@ -524,4 +524,177 @@ test("status reports unconfigured, failed reopen, connected and weekly table sta
     assert.deepEqual([broken.connected, broken.configuredPath, broken.counts], [false, null, null]);
     assert.match(broken.lastError, /Settings file could not be read/);
   } finally { cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+function toolHarness(dir: string) {
+  const hooks: Record<string, (...args: any[]) => any> = {};
+  const handlers: Record<string, (...args: any[]) => any> = {};
+  const server = {
+    addHook: (name: string, fn: (...args: any[]) => any) => { hooks[name] = fn; },
+    handle: (contract: { name: string }, fn: (...args: any[]) => any) => { handlers[contract.name] = fn; },
+  } as unknown as PluginServerContext;
+  const cleanup = contributeMemory(server, join(dir, "settings.json"));
+  const handle = { id: "agent", address: { serverId: "host-a" }, workspaceId: "workspace-a", cwd: null, refresh: async () => ({ agent: {} }) };
+  const paseo = {
+    agents: { ref: () => handle },
+    workspaces: { ref: (id: string) => ({ refresh: async () => id === "workspace-a" ? { projectId: "project-a", name: "Workspace A" } : null }) },
+    hosts: { list: async () => ({ self: { serverId: "host-a", label: "Host A" }, hosts: [] }) },
+    projects: { list: async () => ({ projects: [{ projectId: "project-a" }] }) },
+  };
+  return { hooks, handlers, paseo, cleanup };
+}
+
+function approvedTarget(service: MemoryService, text: string) {
+  const page = service.search("approved", "");
+  const item = page.memories.find((entry) => entry.text === text);
+  if (item?.kind !== "approved") throw new Error(`approved memory expected: ${text}`);
+  return { generation: page.generation, id: item.id, expectedText: item.text, expectedSourceHash: item.sourceHash };
+}
+
+test("memory_lookup caps results, requires every word and reports verification instead of source", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const path = join(dir, "memory.sqlite");
+  const h = toolHarness(dir);
+  try {
+    h.handlers["memory.database"]!({ path });
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("INSERT INTO confirmations VALUES (?, ?)").run("c", "{}");
+      const insert = db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)");
+      for (let i = 0; i < 22; i++) insert.run(`h${i}`, `Host entry ${i}`, "host", "host-a", "legacy", "c");
+      insert.run("native", "Native approved alpha", "host", "host-a", JSON.stringify({ verification: "native-question-response", evidence: ["e"] }), "c");
+      insert.run("edited", "Edited alpha note", "host", "host-a", JSON.stringify({ verification: "settings-edit", original: "legacy" }), "c");
+      insert.run("created", "Created alpha ab", "host", "host-a", JSON.stringify({ verification: "settings-create" }), "");
+      insert.run("ws", "Workspace only entry", "workspace", "workspace-a", "legacy", "");
+      insert.run("other-ws", "Other workspace entry", "workspace", "workspace-b", "legacy", "");
+    } finally { db.close(); }
+    const tools = (await h.hooks["agent.open.before"]!({ request: { agentId: "agent", tools: [] } }, { paseo: h.paseo })).tools;
+    const lookup = tools.find((tool: { name: string }) => tool.name === "memory_lookup");
+    const call = async (input: object) => (await lookup.execute(lookupInput.parse(input), { agent: { id: "agent" }, paseo: h.paseo })).structuredContent;
+    const all = await call({ scopes: ["host", "host"] });
+    assert.deepEqual([all.total, all.truncated, all.memories.length, all.memories[0].id], [25, true, 20, "created"]);
+    assert.equal(all.memories.some((entry: object) => "source" in entry), false);
+    assert.deepEqual((await call({ scopes: ["host"], query: "alpha" })).memories.map((entry: { id: string; verification: string }) => [entry.id, entry.verification]),
+      [["created", "settings-create"], ["edited", "settings-edit"], ["native", "native-question-response"]]);
+    assert.deepEqual((await call({ scopes: ["host"], query: "ab ALPHA" })).memories.map((entry: { id: string }) => entry.id), ["created"]);
+    const capped = await call({ scopes: ["host"], query: "entry 2", limit: 1 });
+    assert.deepEqual([capped.total, capped.truncated, capped.memories.map((entry: { id: string; verification: string }) => [entry.id, entry.verification])], [4, true, [["h21", "legacy"]]]);
+    assert.deepEqual((await call({ scopes: ["workspace"] })).memories.map((entry: { id: string; scope: object }) => [entry.id, entry.scope]), [["ws", { kind: "workspace", id: "workspace-a" }]]);
+    assert.equal(lookupInput.safeParse({ scopes: ["host"], limit: 51 }).success, false);
+    assert.equal(proposeInput.safeParse({ action: "propose", locator: source.locator, candidates: [{ id: "a", text: "x", scopeKind: "workspace" }, { id: "b", text: "y", scopeKind: "host" }] }).success, false);
+  } finally { await h.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("startup pins replace automatic selection per host and fall back when none remain", () => withService((service, path) => {
+  service.configure(path);
+  for (const n of [1, 2, 3, 4, 5, 6]) approve(service, `Native ${n}`, `c${n}`);
+  const db = new DatabaseSync(path);
+  try {
+    const insert = db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)");
+    insert.run("legacy", "Legacy host", "host", "host-a", "legacy", "c1");
+    insert.run("other", "Other host native", "host", "host-b", JSON.stringify({ verification: "native-question-response", evidence: ["e"] }), "c1");
+  } finally { db.close(); }
+  assert.deepEqual(service.startupInstructions("host-a"), ["Native 6", "Native 5", "Native 4", "Native 3", "Native 2"]);
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 1"), true), { status: "pinned" });
+  assert.deepEqual(service.startupInstructions("host-a"), ["Native 1"]);
+  assert.deepEqual(service.startupInstructions("host-b"), ["Other host native"]);
+  const flags = (text: string) => {
+    const item = service.search("approved", "").memories.find((entry) => entry.text === text);
+    return item?.kind === "approved" ? [item.startup, item.pinned, item.pinnable, item.created] : [];
+  };
+  assert.deepEqual([flags("Native 1"), flags("Native 6"), flags("Legacy host"), flags("Other host native")], [[true, true, true, false], [false, false, true, false], [false, false, false, false], [true, false, true, false]]);
+  assert.deepEqual(service.pin(approvedTarget(service, "Legacy host"), true), { status: "ineligible" });
+  const counts = () => service.status({ configuredPath: path, lastError: null, autoMemory: { learn: false, use: false } }).counts;
+  assert.deepEqual(counts(), { approved: 8, startup: 2, pinned: 1, auto: 0 });
+  const { generation } = service.search("approved", "");
+  assert.equal(service.createApproved(generation, { kind: "host", id: "host-a" }, "Created pin", true).status, "created");
+  assert.deepEqual(flags("Created pin"), [true, true, true, true]);
+  assert.deepEqual(service.startupInstructions("host-a"), ["Created pin", "Native 1"]);
+  for (const n of [2, 3, 4]) assert.deepEqual(service.pin(approvedTarget(service, `Native ${n}`), true), { status: "pinned" });
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 5"), true), { status: "limit_reached" });
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 1"), true), { status: "pinned" });
+  assert.deepEqual(service.createApproved(generation, { kind: "host", id: "host-a" }, "Over limit", true), { status: "limit_reached" });
+  assert.equal(service.search("approved", "Over limit").total, 0);
+  assert.equal(service.createApproved(generation, { kind: "host", id: "host-b" }, "Host B pin", true).status, "created");
+  assert.deepEqual(service.startupInstructions("host-b"), ["Host B pin"]);
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 1"), false), { status: "unpinned" });
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 1"), false), { status: "unpinned" });
+  const created = approvedTarget(service, "Created pin");
+  assert.deepEqual(service.editApproved(created, "Created pin edited"), { status: "updated" });
+  assert.equal(JSON.parse(service.lookup([host]).memories.find((entry) => entry.id === created.id)!.source).verification, "settings-create");
+  assert.deepEqual(flags("Created pin edited"), [true, true, true, true]);
+  assert.deepEqual(service.editApproved(approvedTarget(service, "Created pin edited"), "x".repeat(801)), { status: "updated", unpinned: true });
+  const native2 = approvedTarget(service, "Native 2");
+  assert.deepEqual(service.editApproved(native2, "Native 2 edited"), { status: "updated", unpinned: true });
+  assert.deepEqual(service.pin(native2, true), { status: "conflict" });
+  const native3 = approvedTarget(service, "Native 3");
+  assert.deepEqual(service.deleteApproved(native3), { status: "deleted" });
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try { assert.equal(reader.prepare("SELECT count(*) AS n FROM startup_pins WHERE memory_id = ?").get(native3.id)?.n, 0); } finally { reader.close(); }
+  assert.deepEqual(service.startupInstructions("host-a"), ["Native 4"]);
+  assert.deepEqual(service.pin(approvedTarget(service, "Native 4"), false), { status: "unpinned" });
+  assert.deepEqual(service.startupInstructions("host-a"), ["Native 6", "Native 5", "Native 4", "Native 1"]);
+  assert.deepEqual(counts(), { approved: 9, startup: 5, pinned: 1, auto: 0 });
+}));
+
+test("memory.create resolves its target, honors the generation and caps pins at five", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const h = toolHarness(dir);
+  try {
+    h.handlers["memory.database"]!({ path: join(dir, "memory.sqlite") });
+    const { generation } = h.handlers["memory.status"]!({});
+    const create = (input: object) => h.handlers["memory.create"]!(input, { paseo: h.paseo });
+    assert.equal((await create({ generation, scope: { kind: "host" }, text: "Direct host rule", pin: true })).status, "created");
+    assert.deepEqual(await create({ generation, scope: { kind: "project", id: "missing" }, text: "Lost", pin: false }), { status: "missing_target" });
+    assert.deepEqual(await create({ generation, scope: { kind: "workspace", id: "workspace-z" }, text: "Lost", pin: false }), { status: "missing_target" });
+    assert.equal((await create({ generation, scope: { kind: "project", id: "project-a" }, text: "Project rule", pin: false })).status, "created");
+    assert.equal((await create({ generation, scope: { kind: "workspace", id: "workspace-a" }, text: "Workspace rule", pin: false })).status, "created");
+    assert.deepEqual(await create({ generation: "stale", scope: { kind: "host" }, text: "Stale", pin: false }), { status: "conflict" });
+    for (let i = 0; i < 4; i++) assert.equal((await create({ generation, scope: { kind: "host" }, text: `Pinned ${i}`, pin: true })).status, "created");
+    assert.deepEqual(await create({ generation, scope: { kind: "host" }, text: "Sixth pin", pin: true }), { status: "limit_reached" });
+    const listed = h.handlers["memory.search"]!({ kind: "approved", query: "" });
+    assert.deepEqual(listed.memories.map((entry: { scope: { kind: string; id: string }; created: boolean }) => [entry.scope.kind, entry.scope.id, entry.created]).slice(-3),
+      [["workspace", "workspace-a", true], ["project", "project-a", true], ["host", "host-a", true]]);
+    assert.equal(listed.total, 7);
+    const opened = await h.hooks["agent.open.before"]!({ request: { agentId: "agent", reason: "create", purpose: "interactive", provider: "codex", tools: [], appendSystemPrompt: [] } }, { paseo: h.paseo });
+    assert.match(opened.appendSystemPrompt.join("\n"), /Direct host rule/);
+    const base = { generation, scope: { kind: "host" }, text: "Rule", pin: false };
+    assert.equal(memoryCreate.input.safeParse({ ...base, scope: { kind: "project", id: "project-a" }, pin: true }).success, false);
+    assert.equal(memoryCreate.input.safeParse({ ...base, text: "a".repeat(801) }).success, false);
+    assert.equal(memoryCreate.input.safeParse({ ...base, text: `  ${"😀".repeat(800)}  ` }).success, true);
+  } finally { await h.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("memory.search filters by scope before counting and limiting", () => withService((service, path) => {
+  service.configure(path);
+  const { generation } = service.search("approved", "");
+  for (const [kind, id, text] of [["host", "host-a", "Host rule"], ["project", "p1", "Project one rule"], ["project", "p2", "Project two rule"], ["workspace", "w1", "Workspace rule"]]) {
+    service.createApproved(generation, { kind: kind!, id: id! }, text!, false);
+    service.saveAuto("host-a", { kind: kind!, id: id! }, "preference", text!, normalized(text!), "{}");
+  }
+  for (const kind of ["approved", "auto"] as const) {
+    assert.equal(service.search(kind, "rule").total, 4);
+    const projects = service.search(kind, "rule", 1, { kind: "project" });
+    assert.deepEqual([projects.total, projects.truncated, projects.memories.map((entry) => entry.text)], [2, true, ["Project two rule"]]);
+    assert.deepEqual(service.search(kind, "", 50, { kind: "project", id: "p1" }).memories.map((entry) => entry.text), ["Project one rule"]);
+    assert.deepEqual(service.search(kind, "", 50, { kind: "workspace" }).memories.map((entry) => entry.text), ["Workspace rule"]);
+  }
+}));
+
+test("an 800-character memory with a trailing newline is stored trimmed and stays pinned", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const h = toolHarness(dir);
+  try {
+    h.handlers["memory.database"]!({ path: join(dir, "memory.sqlite") });
+    const { generation } = h.handlers["memory.status"]!({});
+    const text = "가".repeat(800);
+    assert.equal((await h.handlers["memory.create"]!({ generation, scope: { kind: "host" }, text: `${text}\n`, pin: true }, { paseo: h.paseo })).status, "created");
+    assert.equal(h.handlers["memory.status"]!({}).counts.pinned, 1);
+    assert.deepEqual(h.handlers["memory.search"]!({ kind: "approved", query: "" }).memories.map((entry: { text: string; pinned: boolean }) => [entry.text, entry.pinned]), [[text, true]]);
+    const opened = await h.hooks["agent.open.before"]!({ request: { agentId: "agent", reason: "create", purpose: "interactive", provider: "codex", tools: [], appendSystemPrompt: [] } }, { paseo: h.paseo });
+    assert.equal(opened.appendSystemPrompt.join("\n").includes(JSON.stringify([text])), true);
+    const db = new DatabaseSync(join(dir, "memory.sqlite"));
+    try { db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("raw", `\t${text}\r\n`, "host", "host-a", JSON.stringify({ verification: "settings-create" }), ""); } finally { db.close(); }
+    assert.equal(h.handlers["memory.search"]!({ kind: "approved", query: "" }).memories.find((entry: { id: string }) => entry.id === "raw").pinnable, true);
+  } finally { await h.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });

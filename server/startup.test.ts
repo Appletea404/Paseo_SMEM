@@ -80,3 +80,53 @@ test("explicit database configuration survives plugin reopen without changing th
     } finally { await reopened.cleanup?.(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("child sessions get no startup memories and no proposal tool", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-startup-"));
+  const path = join(dir, "memory.sqlite");
+  const { handlers, hooks, cleanup } = harness(join(dir, "settings.json"));
+  try {
+    handlers["memory.database"]!({ path });
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("INSERT INTO confirmations VALUES (?, ?)").run("approved", "{}");
+      db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("style", "Approved host preference", "host", "host-a", JSON.stringify({ verification: "native-question-response", evidence: ["e"] }), "approved");
+    } finally { db.close(); }
+    assert.match((await hooks["agent.open.before"]!({ request }, environment)).appendSystemPrompt[1], /Approved host preference/);
+    for (const change of [{ parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }, { labels: { "paseo.parent-server-id": "server" } }]) {
+      const opened = await hooks["agent.open.before"]!({ request: { ...request, ...change } }, environment);
+      assert.deepEqual(opened.tools.map((t: { name: string }) => t.name), ["memory_lookup"]);
+      assert.deepEqual(opened.appendSystemPrompt, request.appendSystemPrompt);
+    }
+    const cached = { paseo: { agents: { ref: () => ({ address: { serverId: "host-a" }, current: () => ({ parentAgentId: "parent", labels: {} }) }) } } };
+    const opened = await hooks["agent.open.before"]!({ request }, cached);
+    assert.deepEqual(opened.tools.map((t: { name: string }) => t.name), ["memory_lookup"]);
+    assert.deepEqual(opened.appendSystemPrompt, request.appendSystemPrompt);
+  } finally { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("child sessions found only through the cached agent get no automatic memory tools or startup memories", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-startup-"));
+  const path = join(dir, "memory.sqlite");
+  const { handlers, hooks, cleanup } = harness(join(dir, "settings.json"));
+  try {
+    handlers["memory.database"]!({ path });
+    handlers["memory.auto-settings"]!({ learn: true, use: true });
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("INSERT INTO confirmations VALUES (?, ?)").run("approved", "{}");
+      db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run("style", "Approved host preference", "host", "host-a", JSON.stringify({ verification: "native-question-response", evidence: ["e"] }), "approved");
+    } finally { db.close(); }
+    const open = (agent: object | null) => hooks["agent.open.before"]!({ request }, { paseo: { agents: { ref: () => ({ address: { serverId: "host-a" }, current: () => agent }) } } });
+    for (const agent of [{ parentAgentId: "parent", labels: {} }, { parentAgentId: null, labels: { "paseo.parent-agent-id": "parent" } }, { parentAgentId: null, labels: { "paseo.parent-server-id": "server" } }]) {
+      const opened = await open(agent);
+      assert.deepEqual(opened.tools.map((t: { name: string }) => t.name), ["memory_lookup"]);
+      assert.deepEqual(opened.appendSystemPrompt, request.appendSystemPrompt);
+    }
+    for (const agent of [null, { parentAgentId: null, labels: {} }]) {
+      const topLevel = await open(agent);
+      assert.deepEqual(topLevel.tools.map((t: { name: string }) => t.name), ["memory_propose", "memory_lookup", "memory_auto_lookup", "memory_auto_learn"]);
+      assert.match(topLevel.appendSystemPrompt.join("\n"), /Approved host preference/);
+    }
+  } finally { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); }
+});

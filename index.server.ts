@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, memoriesSchema, memoryDelete, memoryEdit, memorySearch, memoryStatus, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
-import { autoEligible, autoTools, readAutoSettings } from "./server/auto-memory.ts";
-import { MemoryService } from "./server/memory.ts";
+import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { autoEligible, autoTools, isChildSession, readAutoSettings } from "./server/auto-memory.ts";
+import { MemoryService, verificationOf } from "./server/memory.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
 import { readRuntimeConfig, runtimeConfigPath, writeRuntimeConfig } from "./server/runtime.ts";
@@ -70,14 +70,21 @@ export function contributeMemory(server: PluginServerContext, configPath: string
   });
   const lookup = defineAgentTool({
     name: "memory_lookup",
-    description: "Look up confirmed memories for explicitly specified relevant scopes. Current user instructions take precedence.",
+    description: "Look up confirmed memories for explicitly specified relevant scopes: project, host, or the exact current workspace. Optional query matches entries containing every whitespace-separated word. Returns the newest entries up to limit (default 20, maximum 50) with total and truncated; verification names the stored evidence type. Current user instructions take precedence.",
     input: lookupInput,
-    async execute(input, { agent, paseo }) { const { context } = await session(paseo, agent.id); return { structuredContent: z.object({ memories: memoriesSchema }).parse({ memories: memory.lookup(input.scopes.map((kind) => scopeId(context, kind))) }) }; },
+    async execute(input, { agent, paseo }) {
+      const { context } = await session(paseo, agent.id);
+      const found = memory.lookup(input.scopes.map((kind) => scopeId(context, kind)), { query: input.query, limit: input.limit });
+      return { structuredContent: lookupOutput.parse({ ...found, memories: found.memories.map(({ source, ...entry }) => ({ ...entry, verification: verificationOf(source) })) }) };
+    },
   });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     const result = { ...request, tools: [...request.tools, propose, lookup] } as typeof request & { appendSystemPrompt?: string[]; background?: boolean; parentAgentId?: string | null; internal?: boolean };
+    const cached = paseo.agents.ref(request.agentId).current?.();
+    const child = isChildSession(result) || Boolean(cached && isChildSession(cached));
+    if (child) result.tools = [...request.tools, lookup];
     if (request.purpose !== "interactive") return result;
-    if (autoEligible(request.provider, result)) {
+    if (!child && autoEligible(request.provider, result)) {
       try {
         const settings = readAutoSettings(configPath);
         const instructions: string[] = [];
@@ -94,7 +101,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
         console.warn("[paseo-smem] auto memory settings unavailable");
       }
     }
-    if (request.reason !== "create") return result;
+    if (request.reason !== "create" || child) return result;
     try {
       const saved = memory.startupInstructions(paseo.agents.ref(request.agentId).address.serverId);
       if (saved) console.info(`[paseo-smem] startup SQLite lookup: ${saved.length} approved host entries`);
@@ -149,8 +156,17 @@ export function contributeMemory(server: PluginServerContext, configPath: string
       return memory.status({ configuredPath: null, lastError: `Settings file could not be read: ${error instanceof Error ? error.message : String(error)}`, autoMemory: { learn: false, use: false } });
     }
   });
-  server.handle(memorySearch, ({ kind, query, limit }) => memory.search(kind, query, limit));
+  server.handle(memorySearch, ({ kind, query, limit, scope }) => memory.search(kind, query, limit, scope));
   server.handle(memoryEdit, (input) => input.kind === "approved" ? memory.editApproved(input, input.text) : memory.editAuto(input, input.text));
   server.handle(memoryDelete, (input) => input.kind === "approved" ? memory.deleteApproved(input) : memory.deleteAuto(input));
+  server.handle(memoryPin, (input) => memory.pin(input, input.pinned));
+  server.handle(memoryCreate, async ({ generation, scope, text, pin }, { paseo }) => {
+    let id: string | undefined;
+    if (scope.kind === "host") id = (await paseo.hosts.list()).self.serverId || undefined;
+    else if (scope.kind === "project") id = (await paseo.projects.list()).projects.some((project) => project.projectId === scope.id) ? scope.id : undefined;
+    else id = await paseo.workspaces.ref(scope.id).refresh() ? scope.id : undefined;
+    if (!id) return { status: "missing_target" as const };
+    return memory.createApproved(generation, { kind: scope.kind, id }, text, pin);
+  });
   return () => memory.close();
 }

@@ -36,8 +36,8 @@ export async function findSource(handle: Awaited<ReturnType<typeof session>>["ha
   if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Source locator does not match.");
   return sourceSchema.parse({ locator: actual, excerpt: item.text.slice(0, 500), role: "user_message" });
 }
-export function scopeId(context: z.infer<typeof contextSchema>, kind: "project" | "host") {
-  const id = kind === "host" ? context.serverId : context.projectId;
+export function scopeId<Kind extends "project" | "host" | "workspace">(context: z.infer<typeof contextSchema>, kind: Kind) {
+  const id = kind === "host" ? context.serverId : kind === "workspace" ? context.workspaceId : context.projectId;
   if (!id) throw new Error("Project scope is unavailable.");
   return { kind, id };
 }

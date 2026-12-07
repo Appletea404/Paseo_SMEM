@@ -13,12 +13,15 @@ type Entry = TimelinePage["entries"][number];
 type UserEntry = Entry & { item: { type: "user_message"; text: string; clientMessageId: string }; turnId: string };
 type SessionMetadata = { background?: boolean; internal?: boolean; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> };
 
+export function isChildSession(session: SessionMetadata) {
+  return Boolean(session.parentAgentId || session.labels?.["paseo.parent-agent-id"] || session.labels?.["paseo.parent-server-id"]);
+}
+
 export function autoEligible(provider: string, session: SessionMetadata) {
   const { labels = {} } = session;
   return (provider === "claude" || provider === "codex" || provider === "omp" || provider === "antigravity") &&
-    !session.background && !session.internal && !session.parentAgentId &&
-    labels["smem-auto"] !== "off" && !labels["paseo.parent-agent-id"] && !labels["paseo.parent-server-id"] &&
-    !labels["paseo.schedule-id"] && !labels["paseo.schedule-run"];
+    !session.background && !session.internal && !isChildSession(session) &&
+    labels["smem-auto"] !== "off" && !labels["paseo.schedule-id"] && !labels["paseo.schedule-run"];
 }
 
 export function readAutoSettings(path: string) {

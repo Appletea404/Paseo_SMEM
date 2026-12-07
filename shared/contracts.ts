@@ -20,8 +20,12 @@ const nativeArguments = z.union([
   z.object({ questions: z.array(z.object({ question: z.string(), header: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })), multiSelect: z.literal(false) })) }),
 ]);
 export const actualNativeStatusSchema = z.object({ status: z.enum(["awaiting_question", "awaiting_response", "processing", "committed", "canceled", "failed", "result_unknown", "unavailable"]), proposalId: z.string().optional(), revision: z.number().int().positive().optional(), next: z.object({ tool: z.enum(["request_user_input_async", "AskUserQuestion"]), arguments: nativeArguments, stage: z.string() }).optional(), count: z.number().int().optional(), selected: z.array(candidateSchema).optional() });
-export const lookupInput = z.object({ scopes: z.array(z.enum(["project", "host"])).min(1) });
-export const memoriesSchema = z.array(z.object({ id: z.string(), text: z.string(), scope: scopeSchema, source: z.string() }));
+export const lookupScopeSchema = z.object({ kind: z.enum(["project", "host", "workspace"]), id: z.string().trim().min(1) });
+export const lookupInput = z.object({
+  scopes: z.array(z.enum(["project", "host", "workspace"])).min(1),
+  query: z.string().trim().max(200).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+});
 export const getProposals = defineRpc({ name: "memory.proposals", input: z.object({ agentId: z.string().min(1) }), output: z.object({ proposals: z.array(proposalSchema) }) });
 export const getProposal = defineRpc({ name: "memory.proposal", input: z.object({ agentId: z.string().min(1), proposalId: z.string().min(1), revision: z.number().int().positive() }), output: z.object({ proposal: proposalSchema.nullable() }) });
 export const setDatabase = defineRpc({ name: "memory.database", input: z.object({ path: z.string().trim().min(1) }), output: z.object({ configured: z.boolean() }) });
@@ -33,25 +37,29 @@ export const autoMemorySavedV1 = { kind: "auto-memory-saved", version: 1, schema
 export const autoMemorySaved = { kind: autoMemorySavedV1.kind, version: 2, schema: z.object({ text: autoLearnInput.shape.text }).strict() } as const;
 const viewScopeSchema = z.object({ kind: z.string(), id: z.string() });
 const countSchema = z.number().int().nonnegative();
+export const lookupOutput = z.object({ total: countSchema, truncated: z.boolean(), memories: z.array(z.object({ id: z.string(), text: z.string(), scope: lookupScopeSchema, verification: z.string() })) });
 export const memoryStatus = defineRpc({
   name: "memory.status",
   input: z.object({}).strict(),
   output: z.object({
     configuredPath: z.string().nullable(), connectedPath: z.string().nullable(), connected: z.boolean(), lastError: z.string().nullable(),
     generation: z.string().nullable(), journalMode: z.string().nullable(), busyTimeoutMs: z.number().int(), ftsReady: z.boolean(),
-    counts: z.object({ approved: countSchema, startup: countSchema, auto: countSchema }).nullable(),
+    counts: z.object({ approved: countSchema, startup: countSchema, pinned: countSchema, auto: countSchema }).nullable(),
     weekly: z.object({ runs: countSchema.nullable(), memories: countSchema.nullable(), latest: z.object({ week: z.string(), selection: z.string() }).nullable() }).nullable(),
     autoMemory: autoSettingsSchema,
   }),
 });
 const memoryKindSchema = z.enum(["approved", "auto"]);
 export const managedMemorySchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string() }),
+  z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string(), pinned: z.boolean(), pinnable: z.boolean(), created: z.boolean() }),
   z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), sourceHash: z.string() }),
 ]);
 export const memorySearch = defineRpc({
   name: "memory.search",
-  input: z.object({ kind: memoryKindSchema, query: z.string().max(200), limit: z.number().int().min(1).max(50).optional() }).strict(),
+  input: z.object({
+    kind: memoryKindSchema, query: z.string().max(200), limit: z.number().int().min(1).max(50).optional(),
+    scope: z.object({ kind: z.enum(["host", "project", "workspace"]), id: z.string().trim().min(1).optional() }).strict().optional(),
+  }).strict(),
   output: z.object({ generation: z.string().min(1), total: countSchema, truncated: z.boolean(), memories: z.array(managedMemorySchema) }),
 });
 const target = { generation: z.string().min(1), expectedText: z.string(), expectedSourceHash: z.string().min(1) };
@@ -60,10 +68,30 @@ const autoTarget = z.object({ kind: z.literal("auto"), ...target, rowid: z.numbe
 export const memoryEdit = defineRpc({
   name: "memory.edit",
   input: z.discriminatedUnion("kind", [approvedTarget.extend({ text: memoryText }).strict(), autoTarget.extend({ text: memoryText }).strict()]),
-  output: z.object({ status: z.enum(["updated", "conflict", "not_found", "duplicate", "invalid"]), error: z.string().optional() }),
+  output: z.object({ status: z.enum(["updated", "conflict", "not_found", "duplicate", "invalid"]), error: z.string().optional(), unpinned: z.boolean().optional() }),
 });
 export const memoryDelete = defineRpc({
   name: "memory.delete",
   input: z.discriminatedUnion("kind", [approvedTarget.strict(), autoTarget.strict()]),
   output: z.object({ status: z.enum(["deleted", "conflict", "not_found"]) }),
+});
+export const memoryPin = defineRpc({
+  name: "memory.pin",
+  input: approvedTarget.extend({ pinned: z.boolean() }).strict(),
+  output: z.object({ status: z.enum(["pinned", "unpinned", "conflict", "not_found", "ineligible", "limit_reached"]) }),
+});
+const createText = memoryText.refine((value) => [...value.trim()].length <= 800);
+export const memoryCreate = defineRpc({
+  name: "memory.create",
+  input: z.object({
+    generation: z.string().min(1),
+    scope: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("host") }).strict(),
+      z.object({ kind: z.literal("project"), id: z.string().trim().min(1) }).strict(),
+      z.object({ kind: z.literal("workspace"), id: z.string().trim().min(1) }).strict(),
+    ]),
+    text: createText,
+    pin: z.boolean(),
+  }).strict().refine((input) => !input.pin || input.scope.kind === "host", { message: "Only host memories can be pinned." }),
+  output: z.object({ status: z.enum(["created", "conflict", "limit_reached", "missing_target"]), id: z.string().optional() }),
 });

@@ -161,7 +161,7 @@ for (const provider of ["omp", "antigravity"]) {
     next.agent.parentAgentId = next.request.parentAgentId = source.agent.id;
     next.setUser("For future work, Include trace names in failure reports.");
     const child = await f.hooks["agent.open.before"]!({ request: next.request }, next.environment);
-    assert.deepEqual(child.tools.map((tool: { name: string }) => tool.name), approvals);
+    assert.deepEqual(child.tools.map((tool: { name: string }) => tool.name), ["memory_lookup"]);
     assert.deepEqual((await lookup.execute({ query: "failing test" }, next.environment)).structuredContent.memories, []);
     await f.hooks["agent.turn.after"]!({ agent: next.agent, turnId: next.agent.activeTurn.turnId, outcome: { kind: "completed" } }, next.environment);
     const db = new DatabaseSync(f.databasePath, { readOnly: true });
@@ -286,13 +286,14 @@ test("procedures require the named current-turn shell verification with positive
 test("opt-out, background, child, scheduled and unsupported sessions retain only approved tools", async (t) => {
   const f = await fixture(t);
   assert.equal(await f.learn(), "saved");
-  for (const change of [{ labels: { "smem-auto": "off" } }, { background: true }, { internal: true },
-    { parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }, { labels: { "paseo.schedule-id": "schedule" } },
-    { provider: "other" }, { provider: "OMP" }, { provider: "antigravity-preview" }]) {
+  const children = [{ parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }, { labels: { "paseo.parent-server-id": "server" } }];
+  const childCases = new Set<object>(children);
+  for (const change of [{ labels: { "smem-auto": "off" } }, { background: true }, { internal: true }, ...children,
+    { labels: { "paseo.schedule-id": "schedule" } }, { provider: "other" }, { provider: "OMP" }, { provider: "antigravity-preview" }]) {
     Object.assign(f.request, change);
     Object.assign(f.agent, change);
     const opened = await f.open();
-    assert.deepEqual(opened.tools.map((tool: { name: string }) => tool.name), approvals);
+    assert.deepEqual(opened.tools.map((tool: { name: string }) => tool.name), childCases.has(change) ? ["memory_lookup"] : approvals);
     assert.deepEqual(opened.appendSystemPrompt, ["existing instructions"]);
     assert.equal(await f.learn(), "skipped");
     assert.deepEqual(await f.lookup(), []);

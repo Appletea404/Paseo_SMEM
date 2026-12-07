@@ -1,12 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import { candidateSchema, memoriesSchema, proposalSchema, type scopeSchema } from "../shared/contracts.ts";
+import { candidateSchema, proposalSchema } from "../shared/contracts.ts";
 import { normalized, safeText } from "./auto-memory.ts";
 import { sameContext, scopeId } from "./context.ts";
 import type { z } from "zod";
 
-type Scope = z.infer<typeof scopeSchema>;
 type Proposal = z.infer<typeof proposalSchema>;
 type Candidate = z.infer<typeof candidateSchema>;
 type Row = Record<string, SQLOutputValue>;
@@ -14,10 +13,16 @@ type Target = { generation: string; expectedText: string; expectedSourceHash: st
 type ApprovedTarget = Target & { id: string };
 type AutoTarget = Target & { rowid: number; hostId: string; scope: { kind: string; id: string } };
 
-const startupEligible = `m.scope_kind = 'host' AND length(trim(m.text)) BETWEEN 1 AND 800
-  AND EXISTS (SELECT 1 FROM confirmations c WHERE c.id = m.confirmation_id)
-  AND CASE WHEN json_valid(m.source) THEN json_extract(m.source, '$.verification') = 'native-question-response'
-    AND json_array_length(m.source, '$.evidence') > 0 ELSE 0 END`;
+const hostText = (m: string) => `${m}.scope_kind = 'host' AND length(trim(${m}.text, char(9, 10, 13, 32))) BETWEEN 1 AND 800`;
+const nativeApproved = (m: string) => `EXISTS (SELECT 1 FROM confirmations c WHERE c.id = ${m}.confirmation_id)
+  AND CASE WHEN json_valid(${m}.source) THEN json_extract(${m}.source, '$.verification') = 'native-question-response'
+    AND json_array_length(${m}.source, '$.evidence') > 0 ELSE 0 END`;
+const settingsCreated = (m: string) => `CASE WHEN json_valid(${m}.source) THEN json_extract(${m}.source, '$.verification') = 'settings-create' ELSE 0 END`;
+const startupEligible = `${hostText("m")} AND ${nativeApproved("m")}`;
+const pinEligible = (m: string) => `${hostText(m)} AND (${nativeApproved(m)} OR ${settingsCreated(m)})`;
+const isPinned = "EXISTS (SELECT 1 FROM startup_pins p WHERE p.memory_id = m.id)";
+const startupTarget = `CASE WHEN EXISTS (SELECT 1 FROM startup_pins hp JOIN memories hm ON hm.id = hp.memory_id WHERE hm.scope_id = m.scope_id AND ${pinEligible("hm")})
+  THEN ${isPinned} AND ${pinEligible("m")} ELSE ${startupEligible} END`;
 const settingsEdited = "CASE WHEN json_valid(source) THEN json_extract(source, '$.verification') IS 'settings-edit' ELSE 0 END";
 const editedOriginal = `CASE WHEN json_valid(source) THEN CASE WHEN json_extract(source, '$.verification') = 'settings-edit'
   AND json_extract(source, '$.format') = ? AND json_extract(source, '$.version') = ? THEN json_extract(source, '$.original') END END AS original`;
@@ -60,6 +65,17 @@ function changed(row: Row, target: Target) {
   return row.text !== target.expectedText || sourceHash(row.source) !== target.expectedSourceHash;
 }
 
+function pinCount(db: DatabaseSync, hostId: string) {
+  return Number(db.prepare(`SELECT count(*) AS n FROM startup_pins p JOIN memories m ON m.id = p.memory_id WHERE ${pinEligible("m")} AND m.scope_id = ?`).get(hostId)?.n);
+}
+
+export function verificationOf(source: string) {
+  try {
+    const parsed: unknown = JSON.parse(source);
+    return parsed && typeof parsed === "object" && "verification" in parsed && typeof parsed.verification === "string" ? parsed.verification : "legacy";
+  } catch { return "legacy"; }
+}
+
 export class MemoryService {
   private proposals = new Map<string, Proposal>();
   private db: DatabaseSync | undefined;
@@ -83,7 +99,9 @@ export class MemoryService {
             host_id TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, kind TEXT NOT NULL,
             text TEXT NOT NULL, normalized TEXT NOT NULL, source TEXT NOT NULL,
             UNIQUE (host_id, scope_kind, scope_id, normalized));
-          CREATE INDEX IF NOT EXISTS memories_scope_idx ON memories(scope_kind, scope_id)`);
+          CREATE INDEX IF NOT EXISTS memories_scope_idx ON memories(scope_kind, scope_id);
+          CREATE TABLE IF NOT EXISTS startup_pins (memory_id TEXT PRIMARY KEY);
+          CREATE TRIGGER IF NOT EXISTS startup_pins_memory_ad AFTER DELETE ON memories BEGIN DELETE FROM startup_pins WHERE memory_id = old.id; END`);
         const existing = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('memories_fts', 'auto_memories_fts')").all().map((row) => row.name));
         db.exec(ftsIndex("memories", "text") + ftsIndex("auto_memories", "normalized"));
         for (const fts of ["memories_fts", "auto_memories_fts"]) if (!existing.has(fts)) db.exec(`INSERT INTO ${fts}(${fts}) VALUES ('rebuild')`);
@@ -148,16 +166,23 @@ export class MemoryService {
     this.proposals.delete(id);
     return selected.length;
   }
-  lookup(scopes: Scope[]) {
-    if (!this.db) throw new Error("Database path has not been configured.");
-    const stmt = this.db.prepare("SELECT id, text, scope_kind, scope_id, source FROM memories WHERE scope_kind = ? AND scope_id = ?");
-    const found = new Map<string, unknown>();
-    for (const scope of scopes) for (const row of stmt.all(scope.kind, scope.id)) found.set(String(row.id), { id: row.id, text: row.text, scope: { kind: row.scope_kind, id: row.scope_id }, source: row.source });
-    return memoriesSchema.parse([...found.values()]);
+  lookup(scopes: { kind: string; id: string }[], options: { query?: string; limit?: number } = {}) {
+    const unique = [...new Map(scopes.map((scope) => [JSON.stringify([scope.kind, scope.id]), scope])).values()];
+    return this.transaction("BEGIN", (db) => {
+      const filter = textFilter("text", "memories_fts", options.query ?? "", true);
+      const where = `(${unique.map(() => "(scope_kind = ? AND scope_id = ?)").join(" OR ")})${filter.sql}`;
+      const params = [...unique.flatMap((scope) => [scope.kind, scope.id]), ...filter.params];
+      const total = Number(db.prepare(`SELECT count(*) AS n FROM memories WHERE ${where}`).get(...params)?.n);
+      const memories = db.prepare(`SELECT id, text, scope_kind, scope_id, source FROM memories WHERE ${where} ORDER BY rowid DESC LIMIT ?`).all(...params, options.limit ?? 20)
+        .map((row) => ({ id: String(row.id), text: String(row.text), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, source: String(row.source) }));
+      return { total, truncated: total > memories.length, memories };
+    });
   }
   startupInstructions(hostId: string) {
     if (!this.db) return undefined;
-    const rows = this.db.prepare(`SELECT m.text FROM memories m WHERE ${startupEligible} AND m.scope_id = ?
+    const pinned = this.db.prepare(`SELECT m.text FROM startup_pins p JOIN memories m ON m.id = p.memory_id WHERE ${pinEligible("m")} AND m.scope_id = ?
+      ORDER BY p.rowid DESC LIMIT 5`).all(hostId);
+    const rows = pinned.length ? pinned : this.db.prepare(`SELECT m.text FROM memories m WHERE ${startupEligible} AND m.scope_id = ?
       ORDER BY m.rowid DESC LIMIT 5`).all(hostId);
     return rows.map((r) => String(r.text));
   }
@@ -186,7 +211,10 @@ export class MemoryService {
     return {
       ...base,
       ftsReady: tables.has("memories_fts") && tables.has("auto_memories_fts"),
-      counts: { approved: count("memories"), startup: count(`memories m WHERE ${startupEligible}`), auto: count("auto_memories") },
+      counts: {
+        approved: count("memories"), startup: count(`memories m WHERE ${startupTarget}`),
+        pinned: count(`startup_pins p JOIN memories m ON m.id = p.memory_id WHERE ${pinEligible("m")}`), auto: count("auto_memories"),
+      },
       weekly: {
         runs: tables.has("weekly_review_runs") ? count("weekly_review_runs") : null,
         memories: tables.has("weekly_memories") ? count("weekly_memories") : null,
@@ -194,31 +222,63 @@ export class MemoryService {
       },
     };
   }
-  search(kind: "approved" | "auto", query: string, limit = 50) {
+  search(kind: "approved" | "auto", query: string, limit = 50, scope?: { kind: string; id?: string }) {
+    const scopeSql = scope ? ` AND scope_kind = ?${scope.id === undefined ? "" : " AND scope_id = ?"}` : "";
+    const scopeParams = scope ? (scope.id === undefined ? [scope.kind] : [scope.kind, scope.id]) : [];
     return this.transaction("BEGIN", (db) => {
       if (kind === "approved") {
         const filter = textFilter("text", "memories_fts", query, true);
-        const total = Number(db.prepare(`SELECT count(*) AS n FROM memories m WHERE 1${filter.sql}`).get(...filter.params)?.n);
-        const memories = db.prepare(`SELECT id, text, scope_kind, scope_id, source, CASE WHEN ${startupEligible} THEN 1 ELSE 0 END AS startup, ${settingsEdited} AS edited
-          FROM memories m WHERE 1${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...filter.params, limit)
-          .map((row) => ({ kind: "approved" as const, id: String(row.id), text: String(row.text), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, category: null, startup: Boolean(row.startup), edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
+        const params = [...scopeParams, ...filter.params];
+        const total = Number(db.prepare(`SELECT count(*) AS n FROM memories m WHERE 1${scopeSql}${filter.sql}`).get(...params)?.n);
+        const memories = db.prepare(`SELECT id, text, scope_kind, scope_id, source, CASE WHEN ${startupTarget} THEN 1 ELSE 0 END AS startup, ${settingsEdited} AS edited,
+          ${isPinned} AS pinned, CASE WHEN ${pinEligible("m")} THEN 1 ELSE 0 END AS pinnable, ${settingsCreated("m")} AS created
+          FROM memories m WHERE 1${scopeSql}${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...params, limit)
+          .map((row) => ({ kind: "approved" as const, id: String(row.id), text: String(row.text), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, category: null, startup: Boolean(row.startup), edited: Boolean(row.edited), sourceHash: sourceHash(row.source), pinned: Boolean(row.pinned), pinnable: Boolean(row.pinnable), created: Boolean(row.created) }));
         return { generation: this.generation, total, truncated: total > memories.length, memories };
       }
       const filter = textFilter("normalized", "auto_memories_fts", normalized(query), false);
-      const total = Number(db.prepare(`SELECT count(*) AS n FROM auto_memories WHERE 1${filter.sql}`).get(...filter.params)?.n);
+      const params = [...scopeParams, ...filter.params];
+      const total = Number(db.prepare(`SELECT count(*) AS n FROM auto_memories WHERE 1${scopeSql}${filter.sql}`).get(...params)?.n);
       const memories = db.prepare(`SELECT rowid, host_id, scope_kind, scope_id, kind, text, source, ${settingsEdited} AS edited
-        FROM auto_memories WHERE 1${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...filter.params, limit)
+        FROM auto_memories WHERE 1${scopeSql}${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...params, limit)
         .map((row) => ({ kind: "auto" as const, rowid: Number(row.rowid), hostId: String(row.host_id), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text), category: String(row.kind), startup: false as const, edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
       return { generation: this.generation, total, truncated: total > memories.length, memories };
     });
   }
   editApproved(target: ApprovedTarget, text: string) {
     return this.change(target.generation, (db) => {
-      const row = db.prepare(`SELECT text, source, ${editedOriginal} FROM memories WHERE id = ?`).get("paseo-smem-source", 3, target.id);
+      const row = db.prepare(`SELECT text, source, ${editedOriginal}, ${settingsCreated("m")} AS created FROM memories m WHERE id = ?`).get("paseo-smem-source", 3, target.id);
       if (!row) return { status: "not_found" as const };
       if (changed(row, target)) return { status: "conflict" as const };
-      db.prepare("UPDATE memories SET text = ?, source = ? WHERE id = ?").run(text, editedSource("paseo-smem-source", 3, row), target.id);
-      return { status: "updated" as const };
+      db.prepare("UPDATE memories SET text = ?, source = ? WHERE id = ?").run(text, row.created ? String(row.source) : editedSource("paseo-smem-source", 3, row), target.id);
+      const unpinned = db.prepare(`DELETE FROM startup_pins WHERE memory_id = ? AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = ? AND ${pinEligible("m")})`).run(target.id, target.id);
+      return Number(unpinned.changes) > 0 ? { status: "updated" as const, unpinned: true } : { status: "updated" as const };
+    });
+  }
+  pin(target: ApprovedTarget, pinned: boolean) {
+    return this.change(target.generation, (db) => {
+      const row = db.prepare(`SELECT text, source, scope_id, CASE WHEN ${pinEligible("m")} THEN 1 ELSE 0 END AS eligible, ${isPinned} AS pinned FROM memories m WHERE m.id = ?`).get(target.id);
+      if (!row) return { status: "not_found" as const };
+      if (changed(row, target)) return { status: "conflict" as const };
+      if (!pinned) {
+        db.prepare("DELETE FROM startup_pins WHERE memory_id = ?").run(target.id);
+        return { status: "unpinned" as const };
+      }
+      if (row.pinned) return { status: "pinned" as const };
+      if (!row.eligible) return { status: "ineligible" as const };
+      if (pinCount(db, String(row.scope_id)) >= 5) return { status: "limit_reached" as const };
+      db.prepare("INSERT INTO startup_pins (memory_id) VALUES (?)").run(target.id);
+      return { status: "pinned" as const };
+    });
+  }
+  createApproved(generation: string, scope: { kind: string; id: string }, text: string, pin: boolean) {
+    return this.change(generation, (db) => {
+      if (pin && pinCount(db, scope.id) >= 5) return { status: "limit_reached" as const };
+      const id = randomUUID();
+      const source = JSON.stringify({ format: "paseo-smem-source", version: 4, verification: "settings-create" });
+      db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)").run(id, text.trim(), scope.kind, scope.id, source, "");
+      if (pin) db.prepare("INSERT INTO startup_pins (memory_id) VALUES (?)").run(id);
+      return { status: "created" as const, id };
     });
   }
   editAuto(target: AutoTarget, text: string) {
