@@ -13,11 +13,12 @@ export class MemoryService {
   private proposals = new Map<string, Proposal>();
   private db: DatabaseSync | undefined;
 
-  configure(path: string) {
+  configure(path: string, onReady?: () => void) {
     if (!isAbsolute(path)) throw new Error("An absolute database path is required.");
     const db = new DatabaseSync(path);
     try {
       db.exec("CREATE TABLE IF NOT EXISTS confirmations (id TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, text TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, source TEXT NOT NULL, confirmation_id TEXT NOT NULL)");
+      onReady?.();
     } catch (error) { db.close(); throw error; }
     this.db?.close();
     this.db = db;
@@ -77,6 +78,33 @@ export class MemoryService {
     const found = new Map<string, unknown>();
     for (const scope of scopes) for (const row of stmt.all(scope.kind, scope.id)) found.set(String(row.id), { id: row.id, text: row.text, scope: { kind: row.scope_kind, id: row.scope_id }, source: row.source });
     return memoriesSchema.parse([...found.values()]);
+  }
+  startupInstructions(hostId: string) {
+    if (!this.db) return undefined;
+    const rows = this.db.prepare(`SELECT m.text FROM memories m JOIN confirmations c ON c.id = m.confirmation_id
+      WHERE m.scope_kind = 'host' AND m.scope_id = ? AND length(trim(m.text)) BETWEEN 1 AND 800
+        AND CASE WHEN json_valid(m.source) THEN json_extract(m.source, '$.verification') = 'native-question-response'
+          AND json_array_length(m.source, '$.evidence') > 0 ELSE 0 END
+      ORDER BY m.rowid DESC LIMIT 5`).all(hostId);
+    return rows.map((r) => String(r.text));
+  }
+  saveAuto(hostId: string, scope: { kind: string; id: string }, kind: string, text: string, normalized: string, source: string) {
+    if (!this.db) return "unavailable";
+    this.db.exec(`CREATE TABLE IF NOT EXISTS auto_memories (
+      host_id TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, kind TEXT NOT NULL,
+      text TEXT NOT NULL, normalized TEXT NOT NULL, source TEXT NOT NULL,
+      UNIQUE (host_id, scope_kind, scope_id, normalized))`);
+    const result = this.db.prepare(`INSERT INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (host_id, scope_kind, scope_id, normalized) DO NOTHING`)
+      .run(hostId, scope.kind, scope.id, kind, text, normalized, source);
+    return result.changes ? "saved" : "duplicate";
+  }
+  lookupAuto(hostId: string, local: { kind: string; id: string }, query: string) {
+    if (!this.db?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'auto_memories'").get()) return [];
+    return this.db.prepare(`SELECT text, kind, scope_kind AS scope FROM auto_memories
+      WHERE host_id = ? AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))
+        AND instr(normalized, ?) > 0
+      ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId, query);
   }
   close() { this.db?.close(); }
 }

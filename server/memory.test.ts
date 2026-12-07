@@ -8,7 +8,7 @@ import { MemoryService } from "./memory.ts";
 import { findSource, sameContext, scopeId, sources } from "./context.ts";
 import { proposeInput } from "../shared/contracts.ts";
 import { z } from "zod";
-import contribute from "../index.server.ts";
+import { contributeMemory } from "../index.server.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 const context = { agentId: "agent", serverId: "host-a", workspaceId: "workspace-a", projectId: "project-a", cwd: null, workspaceName: null };
@@ -176,7 +176,7 @@ test("native permission hooks connect confirmed selections to one transaction", 
     addHook: (name: string, fn: (...args: any[]) => any) => { hooks[name] = fn; },
     handle: (contract: { name: string }, fn: (...args: any[]) => any) => { handlers[contract.name] = fn; },
   } as unknown as PluginServerContext;
-  const cleanup = contribute(server);
+  const cleanup = contributeMemory(server, join(dir, "settings.json"));
   const agent = { id: "agent", provider: "codex" };
   let appendCalls = 0;
   let currentProject = "project-a";
@@ -193,7 +193,7 @@ test("native permission hooks connect confirmed selections to one transaction", 
   const signal = new AbortController();
   const hookContext = { paseo, signal: signal.signal };
   try {
-    const tools = (await hooks["agent.open.before"]!({ request: { tools: [] } })).tools;
+    const tools = (await hooks["agent.open.before"]!({ request: { tools: [] } }, hookContext)).tools;
     const tool = tools.find((item: { name: string }) => item.name === "memory_propose");
     const toolContext = { agent, paseo };
     const listed = (await tool.execute({ action: "sources" }, toolContext)).structuredContent;

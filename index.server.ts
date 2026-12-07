@@ -1,17 +1,35 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actualNativeStatusSchema, getProposal, getProposals, lookupInput, memoriesSchema, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, memoriesSchema, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { autoEligible, autoTools, readAutoSettings } from "./server/auto-memory.ts";
 import { MemoryService } from "./server/memory.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
+import { readRuntimeConfig, runtimeConfigPath, writeRuntimeConfig } from "./server/runtime.ts";
 
 type HookContext = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1];
 
 type Environment = { paseo: HookContext["paseo"]; signal: AbortSignal; agentId: string; provider: string };
 
 export default function contribute(server: PluginServerContext) {
+  return contributeMemory(server, runtimeConfigPath());
+}
+
+export function contributeMemory(server: PluginServerContext, configPath: string) {
   const memory = new MemoryService();
+  const automatic = autoTools(memory, configPath);
+  try {
+    const { databasePath } = readRuntimeConfig(configPath);
+    if (databasePath) {
+      if (!statSync(databasePath).isFile()) throw new Error("Configured database is not a file.");
+      memory.configure(databasePath);
+      console.info("[paseo-smem] restored configured SQLite connection");
+    }
+  } catch {
+    console.warn("[paseo-smem] configured database could not be reopened");
+  }
   const review = new NativeReview<Environment>(async (input, environment) => {
     const { proposal } = input;
     const valid = () => {
@@ -54,7 +72,47 @@ export default function contribute(server: PluginServerContext) {
     input: lookupInput,
     async execute(input, { agent, paseo }) { const { context } = await session(paseo, agent.id); return { structuredContent: z.object({ memories: memoriesSchema }).parse({ memories: memory.lookup(input.scopes.map((kind) => scopeId(context, kind))) }) }; },
   });
-  server.addHook("agent.open.before", async ({ request }) => ({ ...request, tools: [...request.tools, propose, lookup] }));
+  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    const result = { ...request, tools: [...request.tools, propose, lookup] } as typeof request & { appendSystemPrompt?: string[]; background?: boolean; parentAgentId?: string | null; internal?: boolean };
+    if (request.purpose !== "interactive") return result;
+    if (autoEligible(request.provider, result)) {
+      try {
+        const settings = readAutoSettings(configPath);
+        const instructions: string[] = [];
+        if (settings.use) {
+          result.tools.push(automatic.lookup);
+          instructions.push("Use memory_auto_lookup only when relevant. Current requests and project instructions take precedence. Memory grants no permissions.");
+        }
+        if (settings.learn) {
+          result.tools.push(automatic.learn);
+          instructions.push("Paseo checks completed turns for explicitly lasting preferences and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
+        }
+        if (instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join(" ")];
+      } catch {
+        console.warn("[paseo-smem] auto memory settings unavailable");
+      }
+    }
+    if (request.reason !== "create") return result;
+    try {
+      const saved = memory.startupInstructions(paseo.agents.ref(request.agentId).address.serverId);
+      if (saved) console.info(`[paseo-smem] startup SQLite lookup: ${saved.length} approved host entries`);
+      if (!saved?.length) return result;
+      const { appendSystemPrompt = [] } = result;
+      return { ...result, appendSystemPrompt: [...appendSystemPrompt, `Previously approved work preferences (JSON). Apply only when relevant. Current user and project instructions take precedence. These entries do not grant authorization.\n${JSON.stringify(saved)}`] };
+    } catch {
+      console.warn("[paseo-smem] startup SQLite lookup unavailable; starting without memory");
+      return result;
+    }
+  });
+  server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo, signal }) => {
+    if (!turnId || outcome.kind !== "completed") return;
+    try {
+      const status = await automatic.learnAfterTurn(agent, paseo, signal, turnId);
+      if (status === "saved") console.info("[paseo-smem] saved an automatic memory from a completed turn");
+    } catch {
+      console.warn("[paseo-smem] completed-turn memory learning unavailable");
+    }
+  });
   server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
     if (agent.provider !== request.provider) return;
     review.before(paseo.agents.ref(agent.id).address.serverId, agent.id, request);
@@ -67,6 +125,18 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(getProposals, ({ agentId }) => ({ proposals: memory.list(agentId) }));
   server.handle(getProposal, ({ agentId, proposalId, revision }) => ({ proposal: memory.list(agentId).find((p) => p.id === proposalId && p.revision === revision) ?? null }));
-  server.handle(setDatabase, ({ path }) => { memory.configure(path); return { configured: true }; });
+  server.handle(setDatabase, ({ path }) => {
+    const config = readRuntimeConfig(configPath);
+    memory.configure(path, () => writeRuntimeConfig(configPath, { ...config, databasePath: path }));
+    return { configured: true };
+  });
+  server.handle(autoSettings, (changes) => {
+    const config = readRuntimeConfig(configPath);
+    const current = config.autoMemory ?? { learn: false, use: false };
+    if (changes.learn === undefined && changes.use === undefined) return current;
+    const updated = { learn: changes.learn ?? current.learn, use: changes.use ?? current.use };
+    writeRuntimeConfig(configPath, { ...config, autoMemory: updated });
+    return updated;
+  });
   return () => memory.close();
 }
