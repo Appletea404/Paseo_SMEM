@@ -1,27 +1,32 @@
 import { useRpc, type PluginAgentPanelProps, type PluginHostProps } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { ScrollView, Text, View } from "react-native";
 import { autoSettings, memoryStatus, setDatabase } from "../shared/contracts.ts";
+import { ActionButton, Banner, Divider, Field, Section, SettingRow, SwitchRow } from "./controls.tsx";
 
 export type Language = "ko" | "en";
 
 const ko = {
-  pathHint: "운영 DB의 절대 경로를 지정해 주세요. 지정 후 열립니다.",
-  pathPlaceholder: "DB 절대 경로",
+  pathTitle: "DB 파일",
+  pathHint: "기억을 저장할 DB 파일의 전체 경로를 입력하고 DB 열기를 누르세요. 같은 경로를 쓰는 사람과 세션은 같은 기억을 공유합니다.",
+  pathPlaceholder: "DB 파일 전체 경로",
   open: "DB 열기",
   configured: "DB 경로가 설정되었습니다.",
   alreadyConfigured: "DB 경로가 설정되어 있습니다.",
   notConfigured: "DB 경로가 설정되지 않았습니다.",
   error: (detail: string) => `오류: ${detail}`,
-  autoLoading: "자동 메모리 설정을 불러오는 중입니다.",
-  autoFailed: "자동 메모리 설정을 처리하지 못했습니다.",
-  autoLearn: (on: boolean) => `자동 학습 ${on ? "켜짐" : "꺼짐"}`,
-  autoUse: (on: boolean) => `자동 재사용 ${on ? "켜짐" : "꺼짐"}`,
+  autoLoading: "자동 기억 설정을 불러오는 중입니다.",
+  autoFailed: "자동 기억 설정을 처리하지 못했습니다.",
+  autoLearn: "자동 학습",
+  autoLearnHint: "최상위 대화의 명확한 지속 지시와 검증된 절차를 자동으로 저장합니다.",
+  autoUse: "자동 재사용",
+  autoUseHint: "에이전트가 현재 프로젝트와 호스트 공통 자동 기억을 필요할 때 검색합니다.",
 };
 
 const en: typeof ko = {
-  pathHint: "Enter the absolute path of the operational database. It opens after you set it.",
-  pathPlaceholder: "Absolute DB path",
+  pathTitle: "Database file",
+  pathHint: "Enter the full path of the memory database file and choose Open DB. People and sessions using the same path share the same memories.",
+  pathPlaceholder: "Full database file path",
   open: "Open DB",
   configured: "The DB path has been set.",
   alreadyConfigured: "A DB path is set.",
@@ -29,8 +34,10 @@ const en: typeof ko = {
   error: (detail: string) => `Error: ${detail}`,
   autoLoading: "Loading automatic memory settings.",
   autoFailed: "Automatic memory settings could not be processed.",
-  autoLearn: (on: boolean) => `Automatic learning ${on ? "on" : "off"}`,
-  autoUse: (on: boolean) => `Automatic reuse ${on ? "on" : "off"}`,
+  autoLearn: "Automatic learning",
+  autoLearnHint: "Saves clear lasting directives and verified procedures from top-level conversations.",
+  autoUse: "Automatic reuse",
+  autoUseHint: "Agents search automatic memories for the current project and shared host memories when needed.",
 };
 
 const dictionaries = { ko, en };
@@ -46,7 +53,7 @@ export function DatabaseSettings({ theme, layout, language = "ko", initialPath, 
   const [autoError, setAutoError] = useState(false);
   const [saving, setSaving] = useState(false);
   const t = dictionaries[language];
-  const color = theme.colors.foreground;
+  const muted = theme.colors.foregroundMuted;
   useEffect(() => { if (initialPath) setPath(initialPath); }, [initialPath]);
   useEffect(() => {
     let active = true;
@@ -61,18 +68,30 @@ export function DatabaseSettings({ theme, layout, language = "ko", initialPath, 
     catch { setAutoError(true); }
     finally { setSaving(false); }
   }
-  return <View style={{ gap: layout.compact ? 8 : 12 }}>
-    <Text style={{ color }}>{t.pathHint}</Text>
-    <TextInput value={path} onChangeText={setPath} placeholder={t.pathPlaceholder} placeholderTextColor={color} style={{ color, borderWidth: 1, borderColor: color, padding: 8 }} />
-    <Pressable onPress={() => void (async () => { try { await configure({ path }); setMessage({ kind: "configured" }); onChanged?.(); } catch (e) { setMessage({ kind: "error", detail: String(e) }); } })()}><Text style={{ color }}>{t.open}</Text></Pressable>
-    <Text style={{ color }}>{message ? message.kind === "error" ? t.error(message.detail) : t.configured : initialPath ? t.alreadyConfigured : t.notConfigured}</Text>
-    {!automatic && !autoError && <Text style={{ color }}>{t.autoLoading}</Text>}
+  const compact = layout.compact;
+  return <>
+    <SettingRow theme={theme} compact={compact} title={t.pathTitle} description={t.pathHint}>
+      <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
+        <Field theme={theme} value={path} onChangeText={setPath} placeholder={t.pathPlaceholder} style={{ flex: compact ? undefined : 1 }} />
+        <ActionButton theme={theme} label={t.open} variant="primary" size="md"
+          onPress={() => void (async () => { try { await configure({ path }); setMessage({ kind: "configured" }); onChanged?.(); } catch (e) { setMessage({ kind: "error", detail: String(e) }); } })()} />
+      </View>
+      {message
+        ? <Banner theme={theme} tone={message.kind === "error" ? "danger" : "success"} text={message.kind === "error" ? t.error(message.detail) : t.configured} />
+        : <Text style={{ color: muted, fontSize: 13 }}>{initialPath ? t.alreadyConfigured : t.notConfigured}</Text>}
+    </SettingRow>
+    <Divider theme={theme} />
+    {!automatic && !autoError && <SettingRow theme={theme} compact={compact} description={t.autoLoading} />}
     {automatic && <>
-      <Pressable accessibilityRole="switch" accessibilityState={{ checked: automatic.learn, disabled: saving }} disabled={saving} onPress={() => void toggleAuto("learn")}><Text style={{ color }}>{t.autoLearn(automatic.learn)}</Text></Pressable>
-      <Pressable accessibilityRole="switch" accessibilityState={{ checked: automatic.use, disabled: saving }} disabled={saving} onPress={() => void toggleAuto("use")}><Text style={{ color }}>{t.autoUse(automatic.use)}</Text></Pressable>
+      <SwitchRow theme={theme} compact={compact} title={t.autoLearn} description={t.autoLearnHint} value={automatic.learn} disabled={saving} onToggle={() => void toggleAuto("learn")} />
+      <Divider theme={theme} />
+      <SwitchRow theme={theme} compact={compact} title={t.autoUse} description={t.autoUseHint} value={automatic.use} disabled={saving} onToggle={() => void toggleAuto("use")} />
     </>}
-    {autoError && <Text style={{ color }}>{t.autoFailed}</Text>}
-  </View>;
+    {autoError && <>
+      {automatic && <Divider theme={theme} />}
+      <SettingRow theme={theme} compact={compact}><Banner theme={theme} tone="danger" text={t.autoFailed} /></SettingRow>
+    </>}
+  </>;
 }
 
 export function MemoryPanel({ theme, layout }: PluginAgentPanelProps) {
@@ -83,7 +102,7 @@ export function MemoryPanel({ theme, layout }: PluginAgentPanelProps) {
     void status({}).then((current) => { if (active && current.configuredPath) setInitialPath(current.configuredPath); }, () => {});
     return () => { active = false; };
   }, [status]);
-  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 16, gap: layout.compact ? 8 : 12 }}>
-    <DatabaseSettings theme={theme} layout={layout} initialPath={initialPath} />
+  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 16 }}>
+    <Section theme={theme}><DatabaseSettings theme={theme} layout={layout} initialPath={initialPath} /></Section>
   </ScrollView>;
 }

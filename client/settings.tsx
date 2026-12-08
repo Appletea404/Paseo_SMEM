@@ -1,9 +1,10 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { usePaseo, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
 import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus } from "../shared/contracts.ts";
+import { ActionButton, Badge, Banner, Disclosure, Divider, Field, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import { DatabaseSettings, type Language } from "./memory.tsx";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -20,136 +21,129 @@ type Outcome = z.output<typeof memoryEdit.output>["status"] | z.output<typeof me
 type Notice = { kind: "outcome"; status: Outcome } | { kind: "error"; detail: string };
 type Action = { type: "edit"; text: string } | { type: "delete" } | { type: "pin"; pinned: boolean };
 
-const guideKeys = ["storage", "search", "concurrency", "startup", "pins", "create", "auto", "lookup", "child", "edit", "delete", "scope"] as const;
+const guideKeys = ["kinds", "scope", "startup", "authority", "manage"] as const;
 const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
+const successOutcomes = new Set<Outcome>(["updated", "deleted", "created", "pinned", "unpinned"]);
 
 const ko = {
-  sections: { status: "현재 동작 상태", database: "DB 및 자동 메모리 설정", guide: "smem 동작 방식", create: "기억 직접 추가", manage: "기억 검색·편집·삭제" },
+  sections: { general: "일반", database: "연결 및 자동 기억", create: "기억 추가", manage: "기억 관리", guide: "사용 안내" },
+  language: { title: "언어", hint: "이 화면에 표시할 언어입니다." },
   status: {
-    connection: "연결 상태", connected: "연결됨", failed: "재연결 오류", unset: "미설정", error: "오류",
+    connection: "연결 상태", connected: "연결됨", failed: "연결 오류", unset: "미설정", error: "오류", dbPath: "DB 경로",
+    mismatch: (configured: string, connected: string) => `설정된 경로와 실제 연결된 경로가 다릅니다. 설정: ${configured} · 연결: ${connected}`,
+    summary: "현재 상태", approved: "승인 기억", auto: "자동 기억", pinned: "고정 기억",
+    startupLabel: "시작 전달", startupRule: "고정한 호스트는 고정 기억만 최대 5개, 고정이 없는 호스트는 대화에서 승인한 800자 이하 최근 호스트 기억을 최대 5개까지 자동으로 고릅니다.",
+    startupCandidates: "자동 전달 후보", wholeDb: (count: number) => `${count}개 · DB 전체`,
+    autoLabel: "자동 기억 동작", autoSummary: (learn: boolean, use: boolean) => `학습 ${learn ? "켜짐" : "꺼짐"} · 재사용 ${use ? "켜짐" : "꺼짐"}`,
+    diagnostics: "진단 정보", details: "자세히", hide: "접기",
     configuredPath: "설정 경로", connectedPath: "연결 경로", none: "없음", journal: "저널 모드", notWal: "WAL 아님",
-    fts: "FTS5 검색 색인", ready: "준비됨", approved: "승인 기억", startup: "시작 지침 주입 대상", pinned: "시작 지침 고정", auto: "자동 기억",
-    weeklyRuns: "주간 스캔", weeklyMemories: "주간 기억", weeklyLatest: "최근 주간 스캔", notCreated: "미생성",
-    autoLearn: "자동 학습", autoUse: "자동 재사용", on: "켜짐", off: "꺼짐",
-    count: (count: number) => `${count}건`,
-    startupCount: (count: number) => `${count}건 (호스트별 최대 5건 주입)`,
-    pinRule: "고정이 0건이면 기존 최신 5건 자동 선택이 재개됩니다. 고정이 있는 호스트는 고정된 기억만 주입합니다.",
+    fts: "FTS5 검색 색인", ready: "준비됨", weeklyRuns: "주간 스캔", weeklyMemories: "주간 기억", weeklyLatest: "최근 주간 스캔", notCreated: "미생성",
+    count: (count: number) => `${count}개`,
     loading: "상태를 불러오는 중입니다.",
     loadFailed: (detail: string) => `상태를 불러오지 못했습니다: ${detail}`,
   },
   selections: { applied: "선택 적용", criteria_unset: "선택 기준 미설정" },
   scopes: { host: "호스트", project: "프로젝트", workspace: "워크스페이스" },
   categories: { preference: "선호", procedure: "절차" },
-  badges: { startup: "시작 지침 대상", pinned: "시작 지침 고정", created: "직접 추가", edited: "편집됨 · 시작 지침 제외", manual: "수동 편집됨" },
+  badges: { startup: "자동 전달 후보", pinned: "고정됨", created: "이 화면에서 추가", edited: "수정됨 · 시작 전달 제외", manual: "수정됨" },
   buttons: {
     refresh: "새로고침", approved: "승인 기억", auto: "자동 기억", search: "검색", save: "저장", cancel: "취소", confirmDelete: "삭제 확인",
     edit: "수정", remove: "삭제", pin: "고정", unpin: "고정 해제", add: "추가", all: "전체",
   },
-  filter: "범위 필터",
+  manage: { kind: "종류", scope: "범위", target: "대상", search: "검색" },
   createForm: {
-    scope: "범위", target: "대상", noTargets: "선택할 대상이 없습니다.", placeholder: "기억 내용 (800자 이하)",
+    scope: "범위", target: "대상", content: "내용", noTargets: "선택할 대상이 없습니다.", placeholder: "기억할 내용 (800자 이하)",
     length: (count: number) => `${count}/800자`,
-    pin: (on: boolean) => `시작 지침에 고정(Pin) ${on ? "켜짐" : "꺼짐"}`,
+    pin: "새 대화에 고정 전달", pinHint: "켜면 이 호스트에서 새로 시작하는 최상위 대화에 이 기억이 전달됩니다. 호스트별 최대 5개입니다.",
     disabled: "DB가 연결되어 있어야 추가할 수 있습니다.",
   },
-  searchPlaceholder: "검색어 (공백으로 나눈 단어를 모두 포함)",
+  searchPlaceholder: "검색어 (입력한 단어를 모두 포함)",
   listLoading: "목록을 불러오는 중입니다.",
   listFailed: (detail: string) => `목록을 불러오지 못했습니다: ${detail}`,
-  summary: (total: number, shown: number, truncated: boolean) => `일치 ${total}건${truncated ? ` 중 최신 ${shown}건만 표시합니다. 검색어로 범위를 좁혀 주세요.` : ""}`,
+  summary: (total: number, shown: number, truncated: boolean) => `${total}개 일치${truncated ? ` · 최근 ${shown}개만 표시합니다. 검색어나 범위로 좁혀 주세요.` : ""}`,
   error: (detail: string) => `오류: ${detail}`,
   outcomes: {
     updated: "수정했습니다.",
-    updatedUnpinned: "수정했습니다. 고정 조건을 벗어나 시작 지침 고정이 해제되었습니다.",
+    updatedUnpinned: "수정했습니다. 고정 조건을 벗어나 고정이 해제되었습니다.",
     deleted: "삭제했습니다.",
     created: "기억을 추가했습니다.",
-    pinned: "시작 지침에 고정했습니다.",
+    pinned: "고정했습니다. 새 대화가 시작될 때 전달됩니다.",
     unpinned: "고정을 해제했습니다.",
-    conflict: "목록을 불러온 뒤 기억이 바뀌었거나 DB가 교체되었습니다. 목록을 새로 불러왔으니 다시 확인해 주세요.",
-    not_found: "대상 기억을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.",
+    conflict: "목록을 불러온 뒤 기억이나 DB가 바뀌었습니다. 목록을 새로 불러왔으니 다시 확인해 주세요.",
+    not_found: "기억을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.",
     duplicate: "같은 범위에 같은 내용의 자동 기억이 이미 있습니다.",
-    invalid: "자동 기억 안전 조건(safeText)을 통과하지 못했습니다. 320자 이하 한 줄로, 경로·URL·이메일·비밀 정보·일회성 표현 없이 입력해 주세요.",
-    limit_reached: "이 호스트의 시작 지침 고정이 이미 5건입니다. 다른 고정을 해제한 뒤 다시 시도해 주세요.",
-    ineligible: "이 기억은 고정할 수 없습니다. 네이티브 질문으로 승인되었거나 직접 추가한 800자 이하 호스트 범위 기억만 고정할 수 있습니다.",
+    invalid: "자동 기억은 320자 이하 한 줄이어야 하며, 경로·주소·이메일·비밀 정보·일회성 표현을 포함할 수 없습니다.",
+    limit_reached: "이 호스트에는 이미 고정 기억이 5개 있습니다. 하나를 해제한 뒤 다시 시도해 주세요.",
+    ineligible: "이 기억은 고정할 수 없습니다. 호스트 범위의 800자 이하 기억 중, 수정하지 않은 대화 승인 기억이나 이 화면에서 추가한 기억만 고정할 수 있습니다.",
     missing_target: "선택한 호스트·프로젝트·워크스페이스를 찾을 수 없습니다.",
   },
   guide: {
-    storage: "저장: 승인 기억과 자동 기억은 지정한 SQLite DB 파일에 기억마다 한 행(memories, auto_memories)으로 저장됩니다. 승인 기록은 confirmations에, 시작 지침 고정은 startup_pins에 따로 남습니다.",
-    search: "검색: 검색어를 공백으로 나눈 단어가 모두 들어 있는 기억만 찾습니다(AND). 3자 이상 단어는 FTS5 trigram 색인으로, 2자 이하 단어는 부분 문자열 비교로 찾습니다. 자동 기억은 NFKC·소문자·공백 정규화 후 비교합니다. 범위 필터는 건수 계산과 50건 상한 적용 전에 적용됩니다.",
-    concurrency: "동시성: DB는 WAL 모드로 열리며(-wal, -shm 파일 생성) 다른 연결이 잠그고 있으면 busy_timeout 3000ms까지 기다립니다.",
-    startup: "시작 지침: 새 최상위 대화형 세션이 만들어질 때 같은 호스트에 고정된 기억을 최근 고정 순으로 최대 5건 넣습니다. 고정이 0건이면 네이티브 질문으로 승인된 호스트 범위 기억 중 최신 5건을 자동 선택합니다. 이 내용은 권한을 부여하지 않으며 현재 사용자·프로젝트 지침이 우선합니다.",
-    pins: "고정: 네이티브 질문으로 승인된 기억과 이 화면에서 직접 추가한 기억 중 800자 이하 호스트 범위 기억만 호스트별 최대 5건까지 고정할 수 있습니다. 고정 조건을 벗어나도록 편집하거나 삭제하면 고정이 해제됩니다.",
-    create: "직접 추가: 호스트·프로젝트·워크스페이스 범위를 골라 800자 이하 기억을 추가합니다. 출처는 settings-create로 기록되고 승인 기록(confirmations)은 만들지 않습니다. 호스트 범위만 추가와 동시에 고정할 수 있습니다.",
-    auto: "자동 학습·재사용: Claude Code, Codex, OMP, Antigravity의 최상위 대화형 세션에서만 동작합니다. 백그라운드·내부·하위·예약 세션과 smem-auto=off 레이블 세션은 제외됩니다. 자동 학습은 '앞으로', 'For future work,' 같은 명시적인 지속 지시와 같은 턴에서 테스트 성공이 확인된 절차만 저장합니다. 자동 재사용은 현재 프로젝트(없으면 워크스페이스)와 같은 호스트의 공통 기억에서 최대 5건을 찾습니다.",
-    lookup: "memory_lookup: 에이전트가 프로젝트·호스트·현재 워크스페이스 범위를 지정해 승인 기억을 조회합니다. 검색어(모든 단어 포함)와 상한(기본 20건, 최대 50건)을 쓸 수 있고, 결과에는 전체 건수·잘림 여부와 출처 원문 대신 verification 종류만 담깁니다.",
-    child: "하위 세션: 상위 에이전트가 있는 세션에는 시작 지침을 넣지 않고 memory_propose를 제공하지 않으며 memory_lookup만 제공합니다.",
-    edit: "편집: 승인 기억을 편집하면 출처가 settings-edit로 바뀌어 시작 지침 대상에서 빠지고, memory_lookup으로는 계속 조회됩니다. 직접 추가한 기억은 편집해도 settings-create 출처가 유지됩니다. 자동 기억 편집은 자동 학습과 같은 안전 조건(safeText)을 통과해야 하며 출처가 settings-edit로 구분됩니다. 원래 출처는 original에 보존됩니다.",
-    delete: "삭제: 선택한 기억 행만 삭제하고 confirmations 기록은 보존하므로 같은 승인이 다시 처리되어도 기억이 되살아나지 않습니다. 이미 실행 중인 세션에 전달된 시작 지침이나 조회 결과는 즉시 회수되지 않습니다. 삭제한 자동 기억은 같은 지시가 다시 나오면 다시 학습될 수 있습니다.",
-    scope: "편집·삭제·직접 추가·고정은 이 설정 화면에서만 할 수 있으며 AI 도구에는 제공되지 않습니다.",
+    kinds: { label: "기억 종류", text: "승인 기억은 대화에서 확인을 거쳤거나 이 화면에서 추가한 기억입니다. 자동 기억은 분명한 지속 지시나 검증된 절차에서 저장되며 위의 자동 학습·자동 재사용 스위치로 제어합니다. 자동 기억을 수정할 때는 짧은 한 줄이어야 하고 민감 정보나 일회성 표현은 쓸 수 없습니다." },
+    scope: { label: "범위", text: "기억은 호스트·프로젝트·워크스페이스 범위로 저장되며, 같은 DB와 범위를 쓰는 모든 사람과 세션이 함께 영향을 받습니다. 비밀번호나 토큰 같은 민감 정보는 입력하지 마세요. 직접 추가한 기억은 자동으로 걸러지지 않습니다." },
+    startup: { label: "시작 전달", text: "새 최상위 대화형 세션이 시작되면 해당 호스트의 고정 기억(최대 5개)이 전달됩니다. 고정이 없으면 대화에서 승인한 800자 이하 최근 호스트 기억(최대 5개)을 자동으로 고릅니다. 나머지는 필요할 때 조회합니다. 하위 세션에는 시작 전달·기억 제안·자동 기억 도구 없이 조회(memory_lookup)만 제공됩니다." },
+    authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
+    manage: { label: "관리", text: "추가·수정·삭제·고정은 이 화면에서만 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
   },
 };
 
 const en: typeof ko = {
-  sections: { status: "Current status", database: "Database and automatic memory", guide: "How smem works", create: "Add a memory", manage: "Search, edit and delete memories" },
+  sections: { general: "General", database: "Connection and automatic memory", create: "Add a memory", manage: "Manage memories", guide: "How it works" },
+  language: { title: "Language", hint: "Language used on this screen." },
   status: {
-    connection: "Connection", connected: "Connected", failed: "Reopen error", unset: "Not configured", error: "Error",
+    connection: "Connection", connected: "Connected", failed: "Connection error", unset: "Not configured", error: "Error", dbPath: "Database path",
+    mismatch: (configured: string, connected: string) => `The configured path differs from the connected path. Configured: ${configured} · Connected: ${connected}`,
+    summary: "Current status", approved: "Approved memories", auto: "Automatic memories", pinned: "Pinned memories",
+    startupLabel: "Startup", startupRule: "A host with pins gets only its pinned memories (up to 5); a host without pins gets up to 5 recent conversation-approved host memories of up to 800 characters chosen automatically.",
+    startupCandidates: "Startup candidates", wholeDb: (count: number) => `${count} · whole DB`,
+    autoLabel: "Automatic memory", autoSummary: (learn: boolean, use: boolean) => `Learning ${learn ? "on" : "off"} · Reuse ${use ? "on" : "off"}`,
+    diagnostics: "Diagnostics", details: "Details", hide: "Hide",
     configuredPath: "Configured path", connectedPath: "Connected path", none: "None", journal: "Journal mode", notWal: "not WAL",
-    fts: "FTS5 search index", ready: "Ready", approved: "Approved memories", startup: "Startup instruction candidates", pinned: "Pinned startup memories", auto: "Automatic memories",
-    weeklyRuns: "Weekly scans", weeklyMemories: "Weekly memories", weeklyLatest: "Latest weekly scan", notCreated: "Not created",
-    autoLearn: "Automatic learning", autoUse: "Automatic reuse", on: "On", off: "Off",
+    fts: "FTS5 search index", ready: "Ready", weeklyRuns: "Weekly scans", weeklyMemories: "Weekly memories", weeklyLatest: "Latest weekly scan", notCreated: "Not created",
     count: (count: number) => `${count}`,
-    startupCount: (count: number) => `${count} (up to 5 per host are injected)`,
-    pinRule: "With no pins, automatic selection of the 5 most recent entries resumes. A host with pins injects only its pinned memories.",
     loading: "Loading status.",
     loadFailed: (detail: string) => `Status could not be loaded: ${detail}`,
   },
   selections: { applied: "Selection applied", criteria_unset: "Criteria unset" },
   scopes: { host: "Host", project: "Project", workspace: "Workspace" },
   categories: { preference: "Preference", procedure: "Procedure" },
-  badges: { startup: "Startup instruction candidate", pinned: "Pinned to startup", created: "Added here", edited: "Edited · excluded from startup", manual: "Manually edited" },
+  badges: { startup: "Startup candidate", pinned: "Pinned", created: "Added here", edited: "Edited · not sent at startup", manual: "Edited" },
   buttons: {
-    refresh: "Refresh", approved: "Approved memories", auto: "Automatic memories", search: "Search", save: "Save", cancel: "Cancel", confirmDelete: "Confirm delete",
+    refresh: "Refresh", approved: "Approved", auto: "Automatic", search: "Search", save: "Save", cancel: "Cancel", confirmDelete: "Confirm delete",
     edit: "Edit", remove: "Delete", pin: "Pin", unpin: "Unpin", add: "Add", all: "All",
   },
-  filter: "Scope filter",
+  manage: { kind: "Kind", scope: "Scope", target: "Target", search: "Search" },
   createForm: {
-    scope: "Scope", target: "Target", noTargets: "No targets are available.", placeholder: "Memory text (up to 800 characters)",
+    scope: "Scope", target: "Target", content: "Content", noTargets: "No targets are available.", placeholder: "What to remember (up to 800 characters)",
     length: (count: number) => `${count}/800 characters`,
-    pin: (on: boolean) => `Pin to startup instructions ${on ? "on" : "off"}`,
+    pin: "Pin for new conversations", pinHint: "When on, this memory is sent to new top-level conversations started on this host. Up to 5 per host.",
     disabled: "Connect a database to add memories.",
   },
-  searchPlaceholder: "Search words (all whitespace-separated words must match)",
+  searchPlaceholder: "Search (every word must match)",
   listLoading: "Loading the list.",
   listFailed: (detail: string) => `The list could not be loaded: ${detail}`,
-  summary: (total: number, shown: number, truncated: boolean) => `${total} matches${truncated ? `; showing only the ${shown} most recent. Narrow the search to see others.` : ""}`,
+  summary: (total: number, shown: number, truncated: boolean) => `${total} matches${truncated ? ` · showing the ${shown} most recent. Narrow the search or scope to see others.` : ""}`,
   error: (detail: string) => `Error: ${detail}`,
   outcomes: {
     updated: "Updated.",
-    updatedUnpinned: "Updated. It no longer qualifies for pinning, so it was unpinned from startup instructions.",
+    updatedUnpinned: "Updated. It no longer qualifies for pinning, so it was unpinned.",
     deleted: "Deleted.",
     created: "Memory added.",
-    pinned: "Pinned to startup instructions.",
+    pinned: "Pinned. It will be sent when new conversations start.",
     unpinned: "Unpinned.",
-    conflict: "The memory changed or the DB was replaced after the list was loaded. The list has been reloaded; please check it again.",
+    conflict: "The memory or the DB changed after the list was loaded. The list has been reloaded; please check it again.",
     not_found: "The memory could not be found. It may already have been deleted.",
     duplicate: "An automatic memory with the same content already exists in the same scope.",
-    invalid: "The text did not pass the automatic memory safety check (safeText). Enter a single line of up to 320 characters without paths, URLs, email addresses, secrets or one-off wording.",
-    limit_reached: "This host already has 5 pinned startup memories. Unpin one and try again.",
-    ineligible: "This memory cannot be pinned. Only host memories of up to 800 characters that were approved through native questions or added here can be pinned.",
+    invalid: "Automatic memories must be a single line of up to 320 characters without paths, addresses, email addresses, secrets or one-off wording.",
+    limit_reached: "This host already has 5 pinned memories. Unpin one and try again.",
+    ineligible: "This memory cannot be pinned. Only host memories of up to 800 characters that were approved in a conversation and not edited, or that were added here, can be pinned.",
     missing_target: "The selected host, project or workspace could not be found.",
   },
   guide: {
-    storage: "Storage: approved and automatic memories are stored one row per memory (memories, auto_memories) in the configured SQLite DB file. Approval records are kept in confirmations and startup pins in startup_pins.",
-    search: "Search: only memories containing every whitespace-separated word are found (AND). Words of three or more characters use the FTS5 trigram index; shorter words use substring matching. Automatic memories are compared after NFKC, lowercase and whitespace normalization. The scope filter applies before counting and the 50-entry limit.",
-    concurrency: "Concurrency: the DB opens in WAL mode (creating -wal and -shm files) and waits up to busy_timeout 3000 ms while another connection holds a lock.",
-    startup: "Startup instructions: when a new top-level interactive session is created, up to 5 memories pinned for the same host are added, most recently pinned first. With no pins, the 5 most recent host memories approved through native questions are selected automatically. They grant no permissions, and current user and project instructions take precedence.",
-    pins: "Pins: only host memories of up to 800 characters that were approved through native questions or added on this screen can be pinned, up to 5 per host. Editing a memory so it no longer qualifies, or deleting it, removes the pin.",
-    create: "Adding: choose a host, project or workspace scope and add a memory of up to 800 characters. Its source is recorded as settings-create and no confirmations record is created. Only host memories can be pinned while adding.",
-    auto: "Automatic learning and reuse: they run only in top-level interactive sessions of Claude Code, Codex, OMP and Antigravity. Background, internal, child and scheduled sessions and sessions labeled smem-auto=off are excluded. Automatic learning stores only explicit lasting directives such as 'For future work,' and procedures whose tests passed in the same turn. Automatic reuse finds up to 5 memories in the current project (or workspace when there is no project) and common memories of the same host.",
-    lookup: "memory_lookup: agents look up approved memories for project, host or current workspace scopes. A query (every word must match) and a limit (default 20, maximum 50) are available; results report the total, whether they were truncated and only the verification type instead of the stored source.",
-    child: "Child sessions: sessions with a parent agent get no startup instructions and no memory_propose; only memory_lookup is offered.",
-    edit: "Editing: an edited approved memory gets a settings-edit source, leaves the startup instructions and stays available through memory_lookup. Memories added on this screen keep their settings-create source when edited. An edited automatic memory must pass the same safety check as automatic learning (safeText) and is marked with a settings-edit source. The previous source is kept in original.",
-    delete: "Deletion: only the selected memory row is deleted and confirmations records are kept, so a repeated approval does not restore it. Startup instructions or lookup results already delivered to running sessions are not withdrawn. A deleted automatic memory can be learned again when the same directive appears again.",
-    scope: "Editing, deleting, adding and pinning are available only on this settings screen and are not offered to AI tools.",
+    kinds: { label: "Kinds", text: "Approved memories were confirmed in a conversation or added on this screen. Automatic memories are saved from clear lasting directives or verified procedures and are controlled by the automatic learning and reuse switches above. An edited automatic memory must be a short single line without sensitive or one-off content." },
+    scope: { label: "Scope", text: "Memories are stored for a host, project or workspace, and everyone and every session using the same DB and scope is affected. Do not enter sensitive information such as passwords or tokens; memories added here are not filtered automatically." },
+    startup: { label: "Startup", text: "When a new top-level interactive session starts, the host\'s pinned memories (up to 5) are sent. With no pins, up to 5 recent conversation-approved host memories of up to 800 characters are chosen automatically. Other memories are looked up when needed. Child sessions get no startup memories, proposals or automatic memory tools; only lookup (memory_lookup) is offered." },
+    authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },
+    manage: { label: "Managing", text: "Adding, editing, deleting and pinning are available only on this screen, and anyone with access to it can change shared memories. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
   },
 };
 
@@ -175,64 +169,53 @@ async function listWorkspaces(paseo: PaseoApi) {
   return entries;
 }
 
-function Button({ theme, label, onPress, disabled, selected }: { theme: Theme; label: string; onPress: () => void; disabled?: boolean; selected?: boolean }) {
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled, selected }} disabled={disabled} onPress={onPress}
-    style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, opacity: disabled ? 0.5 : 1, backgroundColor: selected ? theme.colors.accent : theme.colors.surface0 }}>
-    <Text style={{ color: selected ? theme.colors.accentForeground : theme.colors.foreground }}>{label}</Text>
-  </Pressable>;
-}
-
-function Badge({ theme, label }: { theme: Theme; label: string }) {
-  return <Text style={{ color: theme.colors.foregroundMuted, backgroundColor: theme.colors.surface2, borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2, fontSize: 12 }}>{label}</Text>;
-}
-
-function Section({ theme, title, children }: { theme: Theme; title: string; children: ReactNode }) {
-  return <View style={{ gap: 8, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface1 }}>
-    <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{title}</Text>
-    {children}
-  </View>;
-}
-
-function Row({ children }: { children: ReactNode }) {
-  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{children}</View>;
-}
-
-function Line({ theme, label, value, color }: { theme: Theme; label: string; value: string; color?: string }) {
-  return <Text style={{ color: theme.colors.foregroundMuted }}>{label}: <Text style={{ color: color ?? theme.colors.foreground }}>{value}</Text></Text>;
-}
-
 function TargetChips({ theme, targets, selected, empty, onSelect }: { theme: Theme; targets: Target[]; selected?: string; empty: string; onSelect: (id: string) => void }) {
-  if (!targets.length) return <Text style={{ color: theme.colors.foregroundMuted }}>{empty}</Text>;
-  return <Row>{targets.map((target) => <Button key={target.id} theme={theme} label={target.name || target.id} selected={selected === target.id} onPress={() => onSelect(target.id)} />)}</Row>;
+  if (!targets.length) return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{empty}</Text>;
+  return <Row>{targets.map((target) => <ActionButton key={target.id} theme={theme} size="sm" label={target.name || target.id} selected={selected === target.id} onPress={() => onSelect(target.id)} />)}</Row>;
 }
 
-function StatusDetails({ theme, status, t, selections }: { theme: Theme; status: Status; t: Dictionary["status"]; selections: Dictionary["selections"] }) {
+function StatusDetails({ theme, compact, status, t, selections }: { theme: Theme; compact: boolean; status: Status; t: Dictionary["status"]; selections: Dictionary["selections"] }) {
+  const { colors } = theme;
   const connection = status.connected ? t.connected : status.lastError ? t.failed : t.unset;
-  const tone = status.connected ? theme.colors.statusSuccess : status.lastError ? theme.colors.statusDanger : theme.colors.statusWarning;
+  const tone = status.connected ? colors.statusSuccess : status.lastError ? colors.statusDanger : colors.statusWarning;
   const wal = status.journalMode === null ? "-" : status.journalMode.toLowerCase() === "wal" ? "WAL" : `${status.journalMode} (${t.notWal})`;
   const counted = (count: number | null) => count === null ? t.notCreated : t.count(count);
+  const mismatch = status.configuredPath !== status.connectedPath && Boolean(status.configuredPath || status.connectedPath);
+  const summary = [
+    { key: "connection", label: t.connection, value: connection, color: tone },
+    ...(status.lastError ? [{ key: "error", label: t.error, value: status.lastError, color: colors.statusDanger }] : []),
+    { key: "path", label: t.dbPath, value: (status.connected ? status.connectedPath : status.configuredPath) ?? t.none },
+    ...(status.counts ? [
+      { key: "approved", label: t.approved, value: t.count(status.counts.approved) },
+      { key: "auto", label: t.auto, value: t.count(status.counts.auto) },
+      { key: "pinned", label: t.pinned, value: t.wholeDb(status.counts.pinned) },
+      { key: "startup", label: t.startupLabel, value: t.startupRule },
+    ] : []),
+    { key: "automatic", label: t.autoLabel, value: t.autoSummary(status.autoMemory.learn, status.autoMemory.use) },
+  ];
+  const diagnostics = [
+    ...(status.counts ? [{ key: "candidates", label: t.startupCandidates, value: t.wholeDb(status.counts.startup) }] : []),
+    { key: "configured", label: t.configuredPath, value: status.configuredPath ?? t.none },
+    { key: "connected", label: t.connectedPath, value: status.connectedPath ?? t.none },
+    { key: "journal", label: t.journal, value: wal },
+    { key: "busy", label: "busy_timeout", value: `${status.busyTimeoutMs}ms` },
+    { key: "fts", label: t.fts, value: status.connected ? status.ftsReady ? t.ready : t.none : "-" },
+    ...(status.weekly ? [
+      { key: "weeklyRuns", label: t.weeklyRuns, value: counted(status.weekly.runs) },
+      { key: "weeklyMemories", label: t.weeklyMemories, value: counted(status.weekly.memories) },
+      ...(status.weekly.latest ? [{ key: "weeklyLatest", label: t.weeklyLatest, value: `${status.weekly.latest.week} (${named(selections, status.weekly.latest.selection)})` }] : []),
+    ] : []),
+  ];
   return <>
-    <Line theme={theme} label={t.connection} value={connection} color={tone} />
-    {status.lastError && <Line theme={theme} label={t.error} value={status.lastError} color={theme.colors.statusDanger} />}
-    <Line theme={theme} label={t.configuredPath} value={status.configuredPath ?? t.none} />
-    <Line theme={theme} label={t.connectedPath} value={status.connectedPath ?? t.none} />
-    <Line theme={theme} label={t.journal} value={wal} />
-    <Line theme={theme} label="busy_timeout" value={`${status.busyTimeoutMs}ms`} />
-    <Line theme={theme} label={t.fts} value={status.connected ? status.ftsReady ? t.ready : t.none : "-"} />
-    {status.counts && <>
-      <Line theme={theme} label={t.approved} value={t.count(status.counts.approved)} />
-      <Line theme={theme} label={t.startup} value={t.startupCount(status.counts.startup)} />
-      <Line theme={theme} label={t.pinned} value={t.count(status.counts.pinned)} />
-      <Text style={{ color: theme.colors.foregroundMuted }}>{t.pinRule}</Text>
-      <Line theme={theme} label={t.auto} value={t.count(status.counts.auto)} />
+    <SettingRow theme={theme} compact={compact} title={t.summary}><KeyValueList theme={theme} compact={compact} items={summary} /></SettingRow>
+    {mismatch && <>
+      <Divider theme={theme} />
+      <SettingRow theme={theme} compact={compact}><Banner theme={theme} tone="warning" text={t.mismatch(status.configuredPath ?? t.none, status.connectedPath ?? t.none)} /></SettingRow>
     </>}
-    {status.weekly && <>
-      <Line theme={theme} label={t.weeklyRuns} value={counted(status.weekly.runs)} />
-      <Line theme={theme} label={t.weeklyMemories} value={counted(status.weekly.memories)} />
-      {status.weekly.latest && <Line theme={theme} label={t.weeklyLatest} value={`${status.weekly.latest.week} (${named(selections, status.weekly.latest.selection)})`} />}
-    </>}
-    <Line theme={theme} label={t.autoLearn} value={status.autoMemory.learn ? t.on : t.off} />
-    <Line theme={theme} label={t.autoUse} value={status.autoMemory.use ? t.on : t.off} />
+    <Divider theme={theme} />
+    <Disclosure theme={theme} compact={compact} title={t.diagnostics} showLabel={t.details} hideLabel={t.hide}>
+      <KeyValueList theme={theme} compact={compact} items={diagnostics} />
+    </Disclosure>
   </>;
 }
 
@@ -386,94 +369,97 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const filterTargets = scopeFilter?.kind === "project" ? directory.projects : scopeFilter?.kind === "workspace" ? directory.workspaces : undefined;
   const createTargets = createScope === "project" ? directory.projects : createScope === "workspace" ? directory.workspaces : undefined;
 
-  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 16, gap: layout.compact ? 12 : 16 }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
-      <Button theme={theme} label="한국어" selected={language === "ko"} onPress={() => setLanguage("ko")} />
-      <Button theme={theme} label="English" selected={language === "en"} onPress={() => setLanguage("en")} />
-    </View>
-    <Section theme={theme} title={t.sections.status}>
-      {status && <StatusDetails theme={theme} status={status} t={t.status} selections={t.selections} />}
-      {!status && !statusError && <Text style={{ color: muted }}>{t.status.loading}</Text>}
-      {statusError && <Text style={{ color: theme.colors.statusDanger }}>{t.status.loadFailed(statusError)}</Text>}
-      <Row><Button theme={theme} label={t.buttons.refresh} onPress={() => { void refreshStatus(); void loadDirectory(); }} /></Row>
+  const compact = layout.compact;
+  const banner = (value: Notice) => <Banner theme={theme} tone={value.kind === "error" ? "danger" : successOutcomes.has(value.status) ? "success" : "warning"} text={describe(value)} />;
+
+  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: compact ? 12 : 16, gap: compact ? 20 : 24 }}>
+    <Section theme={theme} title={t.sections.general}
+      trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.refresh} onPress={() => { void refreshStatus(); void loadDirectory(); }} />}>
+      <SettingRow key="language" theme={theme} compact={compact} title={t.language.title} description={t.language.hint}
+        control={<Segmented<Language> theme={theme} value={language} options={[{ value: "ko", label: "한국어" }, { value: "en", label: "English" }]} onChange={setLanguage} />} />
+      {status && <StatusDetails key="status" theme={theme} compact={compact} status={status} t={t.status} selections={t.selections} />}
+      {statusError && <SettingRow key="statusError" theme={theme} compact={compact}><Banner theme={theme} tone="danger" text={t.status.loadFailed(statusError)} /></SettingRow>}
+      {!status && !statusError && <SettingRow key="statusLoading" theme={theme} compact={compact} description={t.status.loading} />}
     </Section>
     <Section theme={theme} title={t.sections.database}>
       <DatabaseSettings theme={theme} layout={layout} language={language} initialPath={status?.configuredPath ?? undefined} onChanged={() => reload()} />
     </Section>
-    <Section theme={theme} title={t.sections.guide}>
-      {guideKeys.map((key) => <Text key={key} style={{ color }}>{`• ${t.guide[key]}`}</Text>)}
-    </Section>
     <Section theme={theme} title={t.sections.create}>
-      {!createReady && <Text style={{ color: muted }}>{t.createForm.disabled}</Text>}
-      <Text style={{ color: muted }}>{t.createForm.scope}</Text>
-      <Row>{scopeKinds.map((scopeKind) => <Button key={scopeKind} theme={theme} label={named(t.scopes, scopeKind)} selected={createScope === scopeKind} disabled={busy}
-        onPress={() => { setCreateScope(scopeKind); setCreateTarget(undefined); if (scopeKind !== "host") setCreatePin(false); }} />)}</Row>
-      {createTargets && <>
-        <Text style={{ color: muted }}>{t.createForm.target}</Text>
+      <SettingRow key="scope" theme={theme} compact={compact} title={t.createForm.scope}
+        control={<Segmented<ScopeKind> theme={theme} value={createScope} disabled={busy} options={scopeKinds.map((scopeKind) => ({ value: scopeKind, label: named(t.scopes, scopeKind) }))}
+          onChange={(scopeKind) => { setCreateScope(scopeKind); setCreateTarget(undefined); if (scopeKind !== "host") setCreatePin(false); }} />} />
+      {createTargets && <SettingRow key="target" theme={theme} compact={compact} title={t.createForm.target}>
         <TargetChips theme={theme} targets={createTargets} selected={createTarget} empty={t.createForm.noTargets} onSelect={setCreateTarget} />
-      </>}
-      <TextInput value={createText} onChangeText={setCreateText} editable={!busy} multiline placeholder={t.createForm.placeholder} placeholderTextColor={muted}
-        style={{ color, minHeight: 72, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 8 }} />
-      <Text style={{ color: createLength > 800 ? theme.colors.statusDanger : muted }}>{t.createForm.length(createLength)}</Text>
-      {createScope === "host" && <Pressable accessibilityRole="switch" accessibilityState={{ checked: createPin, disabled: busy }} disabled={busy} onPress={() => setCreatePin(!createPin)}>
-        <Text style={{ color }}>{t.createForm.pin(createPin)}</Text>
-      </Pressable>}
-      <Row><Button theme={theme} label={t.buttons.add} disabled={!createReady || busy || !createLength || createLength > 800 || (createScope !== "host" && !createTarget)} onPress={() => void submitCreate()} /></Row>
-      {createNotice && <Text style={{ color: theme.colors.statusWarning }}>{describe(createNotice)}</Text>}
+      </SettingRow>}
+      <SettingRow key="content" theme={theme} compact={compact} title={t.createForm.content}>
+        {!createReady && <Text style={{ color: muted, fontSize: 13 }}>{t.createForm.disabled}</Text>}
+        <Field theme={theme} value={createText} onChangeText={setCreateText} editable={!busy} multiline placeholder={t.createForm.placeholder} />
+        <Text style={{ color: createLength > 800 ? theme.colors.statusDanger : muted, fontSize: 13 }}>{t.createForm.length(createLength)}</Text>
+      </SettingRow>
+      {createScope === "host" && <SwitchRow key="pin" theme={theme} compact={compact} title={t.createForm.pin} description={t.createForm.pinHint} value={createPin} disabled={busy} onToggle={() => setCreatePin(!createPin)} />}
+      <SettingRow key="submit" theme={theme} compact={compact}>
+        <Row><ActionButton theme={theme} variant="primary" size="md" label={t.buttons.add} disabled={!createReady || busy || !createLength || createLength > 800 || (createScope !== "host" && !createTarget)} onPress={() => void submitCreate()} /></Row>
+        {createNotice && banner(createNotice)}
+      </SettingRow>
     </Section>
     <Section theme={theme} title={t.sections.manage}>
-      <Row>
-        <Button theme={theme} label={t.buttons.approved} selected={kind === "approved"} onPress={() => switchKind("approved")} />
-        <Button theme={theme} label={t.buttons.auto} selected={kind === "auto"} onPress={() => switchKind("auto")} />
-      </Row>
-      <Text style={{ color: muted }}>{t.filter}</Text>
-      <Row>
-        <Button theme={theme} label={t.buttons.all} selected={!scopeFilter} onPress={() => changeScope(undefined)} />
-        {scopeKinds.map((scopeKind) => <Button key={scopeKind} theme={theme} label={named(t.scopes, scopeKind)} selected={scopeFilter?.kind === scopeKind} onPress={() => changeScope({ kind: scopeKind })} />)}
-      </Row>
-      {scopeFilter && filterTargets && <TargetChips theme={theme} targets={filterTargets} selected={scopeFilter.id} empty={t.createForm.noTargets} onSelect={(id) => changeScope({ kind: scopeFilter.kind, id })} />}
-      <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 8 }}>
-        <TextInput value={query} onChangeText={setQuery} onSubmitEditing={submitSearch} placeholder={t.searchPlaceholder} placeholderTextColor={muted}
-          style={{ flex: layout.compact ? undefined : 1, color, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 8 }} />
-        <Button theme={theme} label={t.buttons.search} onPress={submitSearch} />
-      </View>
-      {notice && <Text style={{ color: theme.colors.statusWarning }}>{describe(notice)}</Text>}
-      {listError && <Text style={{ color: theme.colors.statusDanger }}>{t.listFailed(listError)}</Text>}
-      {!result && !listError && <Text style={{ color: muted }}>{t.listLoading}</Text>}
-      {result && <Text style={{ color: muted }}>{t.summary(result.total, result.memories.length, result.truncated)}</Text>}
+      <SettingRow key="kind" theme={theme} compact={compact} title={t.manage.kind}
+        control={<Segmented<Kind> theme={theme} value={kind} onChange={switchKind} options={[{ value: "approved", label: t.buttons.approved }, { value: "auto", label: t.buttons.auto }]} />} />
+      <SettingRow key="scope" theme={theme} compact={compact} title={t.manage.scope}
+        control={<Segmented<"all" | ScopeKind> theme={theme} value={scopeFilter?.kind ?? "all"}
+          options={[{ value: "all", label: t.buttons.all }, ...scopeKinds.map((scopeKind) => ({ value: scopeKind, label: named(t.scopes, scopeKind) }))]}
+          onChange={(scopeKind) => changeScope(scopeKind === "all" ? undefined : { kind: scopeKind })} />} />
+      {scopeFilter && filterTargets && <SettingRow key="target" theme={theme} compact={compact} title={t.manage.target}>
+        <TargetChips theme={theme} targets={filterTargets} selected={scopeFilter.id} empty={t.createForm.noTargets} onSelect={(id) => changeScope({ kind: scopeFilter.kind, id })} />
+      </SettingRow>}
+      <SettingRow key="search" theme={theme} compact={compact} title={t.manage.search}>
+        <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
+          <Field theme={theme} value={query} onChangeText={setQuery} onSubmitEditing={submitSearch} placeholder={t.searchPlaceholder} style={{ flex: compact ? undefined : 1 }} />
+          <ActionButton theme={theme} variant="secondary" size="md" label={t.buttons.search} onPress={submitSearch} />
+        </View>
+        {notice && banner(notice)}
+        {listError && <Banner theme={theme} tone="danger" text={t.listFailed(listError)} />}
+        {!result && !listError && <Text style={{ color: muted, fontSize: 13 }}>{t.listLoading}</Text>}
+        {result && <Text style={{ color: muted, fontSize: 13 }}>{t.summary(result.total, result.memories.length, result.truncated)}</Text>}
+      </SettingRow>
       {result?.memories.map((item) => {
         const key = item.kind === "approved" ? `${result.generation}:approved:${item.id}:${item.sourceHash}` : `${result.generation}:auto:${item.rowid}:${item.sourceHash}`;
         const draft = editing?.key === key ? editing.text : undefined;
-        return <View key={key} style={{ gap: 6, padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, backgroundColor: theme.colors.surface0 }}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <Badge theme={theme} label={scopeLabel(item.scope)} />
+        const pinned = item.kind === "approved" && item.pinned;
+        return <SettingRow key={key} theme={theme} compact={compact}>
+          <Row>
+            <Badge theme={theme} singleLine label={scopeLabel(item.scope)} />
             {item.kind === "auto" && <Badge theme={theme} label={named(t.categories, item.category)} />}
-            {item.kind === "approved" && item.pinned && <Badge theme={theme} label={t.badges.pinned} />}
+            {pinned && <Badge theme={theme} tone="accent" label={t.badges.pinned} />}
             {item.kind === "approved" && item.startup && <Badge theme={theme} label={t.badges.startup} />}
             {item.kind === "approved" && item.created && <Badge theme={theme} label={t.badges.created} />}
             {item.kind === "approved" && item.edited && <Badge theme={theme} label={t.badges.edited} />}
             {item.kind === "auto" && item.edited && <Badge theme={theme} label={t.badges.manual} />}
-          </View>
+          </Row>
           {draft === undefined
-            ? <Text style={{ color }}>{item.text}</Text>
-            : <TextInput value={draft} onChangeText={(text) => setEditing({ key, text })} multiline={item.kind === "approved"}
-              style={{ color, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 8 }} />}
+            ? <Text style={{ color, fontSize: 14, lineHeight: 20 }}>{item.text}</Text>
+            : <Field theme={theme} value={draft} onChangeText={(text) => setEditing({ key, text })} editable={!busy} multiline={item.kind === "approved"} />}
           <Row>
             {draft !== undefined ? <>
-              <Button theme={theme} label={t.buttons.save} disabled={busy || !draft.trim()} onPress={() => void change(item, { type: "edit", text: draft })} />
-              <Button theme={theme} label={t.buttons.cancel} disabled={busy} onPress={() => setEditing(undefined)} />
+              <ActionButton theme={theme} variant="primary" size="sm" label={t.buttons.save} disabled={busy || !draft.trim()} onPress={() => void change(item, { type: "edit", text: draft })} />
+              <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.cancel} disabled={busy} onPress={() => setEditing(undefined)} />
             </> : deleting === key ? <>
-              <Button theme={theme} label={t.buttons.confirmDelete} disabled={busy} onPress={() => void change(item, { type: "delete" })} />
-              <Button theme={theme} label={t.buttons.cancel} disabled={busy} onPress={() => setDeleting(undefined)} />
+              <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.confirmDelete} disabled={busy} onPress={() => void change(item, { type: "delete" })} />
+              <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.cancel} disabled={busy} onPress={() => setDeleting(undefined)} />
             </> : <>
-              <Button theme={theme} label={t.buttons.edit} disabled={busy} onPress={() => { setDeleting(undefined); setEditing({ key, text: item.text }); }} />
-              <Button theme={theme} label={t.buttons.remove} disabled={busy} onPress={() => { setEditing(undefined); setDeleting(key); }} />
-              {item.kind === "approved" && item.pinned && <Button theme={theme} label={t.buttons.unpin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: false })} />}
-              {item.kind === "approved" && !item.pinned && item.pinnable && <Button theme={theme} label={t.buttons.pin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: true })} />}
+              <ActionButton theme={theme} variant="secondary" size="sm" label={t.buttons.edit} disabled={busy} onPress={() => { setDeleting(undefined); setEditing({ key, text: item.text }); }} />
+              <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.remove} disabled={busy} onPress={() => { setEditing(undefined); setDeleting(key); }} />
+              {pinned && <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.unpin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: false })} />}
+              {item.kind === "approved" && !item.pinned && item.pinnable && <ActionButton theme={theme} variant="secondary" size="sm" label={t.buttons.pin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: true })} />}
             </>}
           </Row>
-        </View>;
+        </SettingRow>;
       })}
+    </Section>
+    <Section theme={theme} title={t.sections.guide}>
+      <SettingRow theme={theme} compact={compact}>
+        <KeyValueList theme={theme} compact={compact} items={guideKeys.map((key) => ({ key, label: t.guide[key].label, value: t.guide[key].text }))} />
+      </SettingRow>
     </Section>
   </ScrollView>;
 }
