@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
-import { autoEligible, autoTools, isChildSession, readAutoSettings } from "./server/auto-memory.ts";
+import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, memorySuggestion, memorySuggestionResolve, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { autoEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText } from "./server/auto-memory.ts";
 import { MemoryService, verificationOf } from "./server/memory.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
@@ -17,9 +17,9 @@ export default function contribute(server: PluginServerContext) {
   return contributeMemory(server, runtimeConfigPath());
 }
 
-export function contributeMemory(server: PluginServerContext, configPath: string) {
+export function contributeMemory(server: PluginServerContext, configPath: string, now: () => number = Date.now) {
   const memory = new MemoryService();
-  const automatic = autoTools(memory, configPath);
+  const automatic = autoTools(memory, configPath, now);
   let lastError: string | null = null;
   try {
     const { databasePath } = readRuntimeConfig(configPath);
@@ -94,7 +94,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
         }
         if (settings.learn) {
           result.tools.push(automatic.learn);
-          instructions.push("Paseo checks completed turns for explicitly lasting preferences and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
+          instructions.push("Paseo checks completed turns for explicitly lasting preferences and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation. For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
         }
         if (instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join(" ")];
       } catch {
@@ -118,6 +118,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     try {
       const status = await automatic.learnAfterTurn(agent, paseo, signal, turnId);
       if (status === "saved") console.info("[paseo-smem] saved an automatic memory from a completed turn");
+      if (status === "suggested") console.info("[paseo-smem] posted a repeated-request confirmation card");
     } catch {
       console.warn("[paseo-smem] completed-turn memory learning unavailable");
     }
@@ -168,5 +169,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     if (!id) return { status: "missing_target" as const };
     return memory.createApproved(generation, { kind: scope.kind, id }, text, pin);
   });
+  server.handle(memorySuggestion, ({ suggestionId }) => memorySuggestion.output.parse(memory.getSuggestion(suggestionId, now())));
+  server.handle(memorySuggestionResolve, (input) => memory.resolveSuggestion(input, safeText, repeatHash, normalized, now()));
   return () => memory.close();
 }

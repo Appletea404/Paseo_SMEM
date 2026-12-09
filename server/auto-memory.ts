@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { normalize } from "node:path";
 import { defineAgentTool } from "@getpaseo/plugin/server";
-import { autoLearnInput, autoLookupInput, autoMemorySaved } from "../shared/contracts.ts";
+import { autoLearnInput, autoLookupInput, autoMemorySaved, memorySuggestionItem } from "../shared/contracts.ts";
 import { session } from "./context.ts";
 import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
@@ -88,6 +88,23 @@ function directive(raw: string) {
   }
 }
 
+export function repeatKey(text: string) {
+  return normalized(text).replace(/[.!。！~…]+$/u, "").trim();
+}
+
+export function repeatHash(hostId: string, text: string) {
+  return createHash("sha256").update(JSON.stringify([hostId, repeatKey(text)])).digest("hex");
+}
+
+function suggestible(raw: string, options: { requireNonDirective: boolean }) {
+  const text = raw.trim();
+  return safeText(text) && text.length >= 8 && text.length <= 240 && text.split(/\s+/).length >= 2 && !/[?？]$/.test(text) &&
+    !/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text) &&
+    !/^(?:git|npm|pnpm|yarn|npx|node|python|python3|pytest|cargo|cmake|docker|kubectl|ssh|scp|curl|wget|powershell|pwsh|bash)\b/i.test(text) &&
+    !/^(?:go\s+(?:test|build|run|vet|fmt|mod)|make\s+(?:test|build|clean|all|install|-))/i.test(text) &&
+    !(options.requireNonDirective && directive(text));
+}
+
 function fingerprint(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -122,15 +139,47 @@ function verification(turn: Entry[], user: UserEntry, text: string, cwd: string)
   }
 }
 
-export function autoTools(memory: MemoryService, configPath: string) {
-  type CandidateInput = { kind: "preference" | "procedure"; text: string };
+export function autoTools(memory: MemoryService, configPath: string, now: () => number = Date.now) {
+  type CandidateInput = { kind: "preference" | "procedure"; text: string; suggest?: true };
+  async function publishSuggestion(paseo: Paseo, agentId: string, id: string, dbPath: string | undefined) {
+    try {
+      const { kind, version } = memorySuggestionItem;
+      await paseo.agents.ref(agentId).timeline.append({ type: "plugin", id: `${kind}:${id}`, kind, version, data: { suggestionId: id } });
+      return "suggested";
+    } catch {
+      memory.expireUnpublishedSuggestion(dbPath, id, now());
+      console.warn("[paseo-smem] memory suggestion card unavailable");
+      return "skipped";
+    }
+  }
   async function learnFromInteraction(agent: SessionMetadata & { id: string; provider: string }, paseo: Paseo, signal: AbortSignal, input?: CandidateInput, completedTurnId?: string) {
     if (signal.aborted || !autoEligible(agent.provider, agent) || !readAutoSettings(configPath).learn) return "skipped";
     const active = await currentInteraction(paseo, agent.id, agent.provider, completedTurnId);
     if (!active || signal.aborted || !readAutoSettings(configPath).learn) return "skipped";
     const { context, local, snapshot, page, user, turn } = active;
+    const suggestion = (text: string) => ({ hostId: context.serverId, local, hash: repeatHash(context.serverId, text), text, normalizedText: normalized(text), agentId: agent.id, turnId: user.turnId, now: now() });
+    if (input?.suggest) {
+      if (input.kind !== "preference") return "skipped";
+      const candidateText = input.text.trim();
+      if (!suggestible(candidateText, { requireNonDirective: false })) return "skipped";
+      const hasEarlierUserTurn = page.entries.some((entry) => isUser(entry) && entry.provider === user.provider &&
+        entry.seqEnd < user.seqStart && entry.turnId !== user.turnId && entry.item.clientMessageId !== user.item.clientMessageId &&
+        !page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other)));
+      if (!hasEarlierUserTurn) return "skipped";
+      const result = memory.createAgentSuggestion(suggestion(candidateText));
+      if (result.status !== "suggested") return result.status === "unavailable" ? "skipped" : result.status;
+      return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
+    }
     const candidate = directive(user.item.text);
-    if (!candidate || (input && candidate.text !== input.text)) return "skipped";
+    if (!candidate) {
+      if (!completedTurnId || input) return "skipped";
+      const raw = user.item.text.trim();
+      if (!suggestible(raw, { requireNonDirective: true })) return "skipped";
+      const result = memory.recordRepeat(suggestion(raw));
+      if (result.status !== "suggested") return result.status === "unavailable" ? "skipped" : result.status;
+      return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
+    }
+    if (input && candidate.text !== input.text) return "skipped";
     const mentionsCommand = /`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(candidate.text);
     const kind = input?.kind ?? (mentionsCommand ? "procedure" : "preference");
     const refs = [sourceRef(user, user.item.text)];
@@ -163,7 +212,7 @@ export function autoTools(memory: MemoryService, configPath: string) {
   }
   const learn = defineAgentTool({
     name: "memory_auto_learn",
-    description: "Submit one useful durable directive only. Copy its exact single-line text after 'For future work,', 'For all projects,', '앞으로', or a repeated 'I prefer' / 'My preference is'. Select procedure only for a reusable instruction with one backticked test command and successful test results in this turn. Skip transient, obvious, speculative, or sensitive content. A skipped result requires no follow-up.",
+    description: "Submit one useful durable directive only. Copy its exact single-line text after 'For future work,', 'For all projects,', '앞으로', or a repeated 'I prefer' / 'My preference is'. Select procedure only for a reusable instruction with one backticked test command and successful test results in this turn. Skip transient, obvious, speculative, or sensitive content. A skipped result requires no follow-up. Set suggest: true with kind: preference only to propose one concise sentence for a request the user repeated across turns in different wording; this shows an editable confirmation card and never saves directly.",
     input: autoLearnInput,
     async execute(input, { agent, paseo, signal }) { return { structuredContent: { status: await learnFromInteraction(agent, paseo, signal, input) } }; },
   });

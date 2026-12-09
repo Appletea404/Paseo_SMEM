@@ -78,11 +78,11 @@ const ko = {
     missing_target: "선택한 호스트·프로젝트·워크스페이스를 찾을 수 없습니다.",
   },
   guide: {
-    kinds: { label: "기억 종류", text: "승인 기억은 대화에서 확인을 거쳤거나 이 화면에서 추가한 기억입니다. 자동 기억은 분명한 지속 지시나 검증된 절차에서 저장되며 위의 자동 학습·자동 재사용 스위치로 제어합니다. 자동 기억을 수정할 때는 짧은 한 줄이어야 하고 민감 정보나 일회성 표현은 쓸 수 없습니다." },
+    kinds: { label: "기억 종류", text: "승인 기억은 대화에서 확인을 거쳤거나 이 화면에서 추가한 기억입니다. 자동 기억은 분명한 지속 지시나 검증된 절차에서 저장되며 위의 자동 학습·자동 재사용 스위치로 제어합니다. 자동 기억을 수정할 때는 짧은 한 줄이어야 하고 민감 정보나 일회성 표현은 쓸 수 없습니다. 같은 프로젝트나 워크스페이스에서 말머리 없는 짧은 요청이 30일 안에 3번 반복되거나 AI가 반복 요청을 정리해 제안하면, 대화창에 수정 가능한 확인 카드가 표시되고 저장을 눌러야 자동 기억이 됩니다. 반복 횟수는 요청 원문 없이 해시로만 집계합니다." },
     scope: { label: "범위", text: "기억은 호스트·프로젝트·워크스페이스 범위로 저장되며, 같은 DB와 범위를 쓰는 모든 사람과 세션이 함께 영향을 받습니다. 비밀번호나 토큰 같은 민감 정보는 입력하지 마세요. 직접 추가한 기억은 자동으로 걸러지지 않습니다." },
     startup: { label: "시작 전달", text: "새 최상위 대화형 세션이 시작되면 해당 호스트의 고정 기억(최대 5개)이 전달됩니다. 고정이 없으면 대화에서 승인한 800자 이하 최근 호스트 기억(최대 5개)을 자동으로 고릅니다. 나머지는 필요할 때 조회합니다. 하위 세션에는 시작 전달·기억 제안·자동 기억 도구 없이 조회(memory_lookup)만 제공됩니다." },
     authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
-    manage: { label: "관리", text: "추가·수정·삭제·고정은 이 화면에서만 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
+    manage: { label: "관리", text: "승인 기억의 추가·고정과 모든 기억의 수정·삭제는 이 화면에서 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 반복 요청 확인 카드는 대화창에서 문구를 고쳐 자동 기억으로 저장하거나 건너뛰거나 다시 묻지 않게 할 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
   },
 };
 
@@ -139,11 +139,11 @@ const en: typeof ko = {
     missing_target: "The selected host, project or workspace could not be found.",
   },
   guide: {
-    kinds: { label: "Kinds", text: "Approved memories were confirmed in a conversation or added on this screen. Automatic memories are saved from clear lasting directives or verified procedures and are controlled by the automatic learning and reuse switches above. An edited automatic memory must be a short single line without sensitive or one-off content." },
+    kinds: { label: "Kinds", text: "Approved memories were confirmed in a conversation or added on this screen. Automatic memories are saved from clear lasting directives or verified procedures and are controlled by the automatic learning and reuse switches above. An edited automatic memory must be a short single line without sensitive or one-off content. When a short request without a lead-in phrase repeats 3 times within 30 days in the same project or workspace, or the AI summarizes a repeated request, an editable confirmation card appears in the conversation and becomes an automatic memory only when you choose Save. Repetitions are counted by hash without storing the request text." },
     scope: { label: "Scope", text: "Memories are stored for a host, project or workspace, and everyone and every session using the same DB and scope is affected. Do not enter sensitive information such as passwords or tokens; memories added here are not filtered automatically." },
     startup: { label: "Startup", text: "When a new top-level interactive session starts, the host\'s pinned memories (up to 5) are sent. With no pins, up to 5 recent conversation-approved host memories of up to 800 characters are chosen automatically. Other memories are looked up when needed. Child sessions get no startup memories, proposals or automatic memory tools; only lookup (memory_lookup) is offered." },
     authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },
-    manage: { label: "Managing", text: "Adding, editing, deleting and pinning are available only on this screen, and anyone with access to it can change shared memories. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
+    manage: { label: "Managing", text: "Adding and pinning approved memories and editing or deleting any memory happen on this screen, and anyone with access to it can change shared memories. Repeated-request confirmation cards in the conversation let you edit the wording and save it as an automatic memory, skip it or stop being asked. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
   },
 };
 

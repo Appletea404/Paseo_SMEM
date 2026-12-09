@@ -31,7 +31,7 @@ export const getProposal = defineRpc({ name: "memory.proposal", input: z.object(
 export const setDatabase = defineRpc({ name: "memory.database", input: z.object({ path: z.string().trim().min(1) }), output: z.object({ configured: z.boolean() }) });
 export const autoSettingsSchema = z.object({ learn: z.boolean(), use: z.boolean() }).strict();
 export const autoSettings = defineRpc({ name: "memory.auto-settings", input: autoSettingsSchema.partial(), output: autoSettingsSchema });
-export const autoLearnInput = z.object({ kind: z.enum(["preference", "procedure"]), text: z.string().min(1).max(240) }).strict();
+export const autoLearnInput = z.object({ kind: z.enum(["preference", "procedure"]), text: z.string().trim().min(1).max(240), suggest: z.literal(true).optional() }).strict();
 export const autoLookupInput = z.object({ query: z.string().trim().min(2).max(100) }).strict();
 export const autoMemorySavedV1 = { kind: "auto-memory-saved", version: 1, schema: z.object({}).strict() } as const;
 export const autoMemorySaved = { kind: autoMemorySavedV1.kind, version: 2, schema: z.object({ text: autoLearnInput.shape.text }).strict() } as const;
@@ -94,4 +94,24 @@ export const memoryCreate = defineRpc({
     pin: z.boolean(),
   }).strict().refine((input) => !input.pin || input.scope.kind === "host", { message: "Only host memories can be pinned." }),
   output: z.object({ status: z.enum(["created", "conflict", "limit_reached", "missing_target"]), id: z.string().optional() }),
+});
+export const memorySuggestionItem = { kind: "memory-suggestion", version: 1, schema: z.object({ suggestionId: z.string().uuid() }).strict() } as const;
+export const memorySuggestion = defineRpc({
+  name: "memory.suggestion",
+  input: z.object({ suggestionId: z.string().uuid() }).strict(),
+  output: z.object({
+    generation: z.string().nullable(),
+    suggestion: z.object({
+      id: z.string().uuid(), revision: z.number().int().positive(), status: z.enum(["pending", "saved", "dismissed", "muted", "expired"]), text: z.string(),
+      origin: z.enum(["repeat", "agent"]), occurrences: z.number().int().min(1), localKind: z.enum(["project", "workspace"]), savedScope: z.enum(["local", "host"]).nullable(),
+    }).nullable(),
+  }),
+});
+export const memorySuggestionResolve = defineRpc({
+  name: "memory.suggestion.resolve",
+  input: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("save"), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive(), text: z.string().trim().min(1).max(240), scope: z.enum(["local", "host"]) }).strict(),
+    z.object({ action: z.enum(["dismiss", "mute"]), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive() }).strict(),
+  ]),
+  output: z.object({ status: z.enum(["saved", "duplicate", "dismissed", "muted", "conflict", "not_found", "invalid", "expired"]) }),
 });

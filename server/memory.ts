@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { candidateSchema, proposalSchema } from "../shared/contracts.ts";
 import { normalized, safeText } from "./auto-memory.ts";
@@ -76,6 +76,46 @@ export function verificationOf(source: string) {
   } catch { return "legacy"; }
 }
 
+const REPEAT_THRESHOLD = 3;
+const WINDOW_MS = 30 * 86_400_000;
+const EXPIRE_MS = 7 * 86_400_000;
+const MAX_PENDING_PER_HOST = 5;
+const MAX_AGENT_SUGGESTIONS_PER_SESSION = 3;
+
+type SuggestionCandidate = { hostId: string; local: { kind: string; id: string }; hash: string; text: string; normalizedText: string; agentId: string; turnId: string; now: number };
+type SuggestionResolution = { action: "save"; generation: string; suggestionId: string; revision: number; text: string; scope: "local" | "host" }
+  | { action: "dismiss" | "mute"; generation: string; suggestionId: string; revision: number };
+
+function sweepSuggestions(db: DatabaseSync, now: number) {
+  db.prepare("UPDATE memory_suggestions SET status = 'expired', text = '', revision = revision + 1, resolved_at_ms = ? WHERE status = 'pending' AND created_at_ms <= ?").run(now, now - EXPIRE_MS);
+  db.prepare("DELETE FROM repeat_occurrences WHERE seen_at_ms < ?").run(now - WINDOW_MS);
+}
+
+function isSuppressed(db: DatabaseSync, { hostId, local, hash, normalizedText, now }: SuggestionCandidate) {
+  if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND normalized = ?
+    AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))`).get(hostId, normalizedText, local.kind, local.id, hostId)) return true;
+  return Boolean(db.prepare(`SELECT 1 FROM memory_suggestions WHERE host_id = ? AND (hash = ? OR resolved_hash = ?) AND (status = 'muted'
+    OR (status = 'pending' AND local_kind = ? AND local_id = ?)
+    OR (status IN ('dismissed', 'saved') AND resolved_at_ms > ? AND ((local_kind = ? AND local_id = ?) OR saved_scope = 'host')))`)
+    .get(hostId, hash, hash, local.kind, local.id, now - WINDOW_MS, local.kind, local.id));
+}
+
+function insertSuggestion(db: DatabaseSync, origin: "repeat" | "agent", occurrences: number, { hostId, local, hash, text, agentId, turnId, now }: SuggestionCandidate) {
+  const id = randomUUID();
+  try {
+    db.prepare(`INSERT INTO memory_suggestions (id, host_id, hash, origin, agent_id, turn_id, text, local_kind, local_id, occurrences, status, revision, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?)`).run(id, hostId, hash, origin, agentId, turnId, text, local.kind, local.id, occurrences, now);
+  } catch (error) {
+    if (error instanceof Error && "errcode" in error && error.errcode === 2067) return undefined;
+    throw error;
+  }
+  return id;
+}
+
+function pendingCount(db: DatabaseSync, hostId: string) {
+  return Number(db.prepare("SELECT count(*) AS n FROM memory_suggestions WHERE host_id = ? AND status = 'pending'").get(hostId)?.n);
+}
+
 export class MemoryService {
   private proposals = new Map<string, Proposal>();
   private db: DatabaseSync | undefined;
@@ -101,7 +141,25 @@ export class MemoryService {
             UNIQUE (host_id, scope_kind, scope_id, normalized));
           CREATE INDEX IF NOT EXISTS memories_scope_idx ON memories(scope_kind, scope_id);
           CREATE TABLE IF NOT EXISTS startup_pins (memory_id TEXT PRIMARY KEY);
-          CREATE TRIGGER IF NOT EXISTS startup_pins_memory_ad AFTER DELETE ON memories BEGIN DELETE FROM startup_pins WHERE memory_id = old.id; END`);
+          CREATE TRIGGER IF NOT EXISTS startup_pins_memory_ad AFTER DELETE ON memories BEGIN DELETE FROM startup_pins WHERE memory_id = old.id; END;
+          CREATE TABLE IF NOT EXISTS repeat_occurrences (
+            host_id TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, hash TEXT NOT NULL,
+            agent_id TEXT NOT NULL, turn_id TEXT NOT NULL, seen_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (host_id, scope_kind, scope_id, hash, agent_id, turn_id));
+          CREATE INDEX IF NOT EXISTS repeat_occurrences_seen_idx ON repeat_occurrences(seen_at_ms);
+          CREATE TABLE IF NOT EXISTS memory_suggestions (
+            id TEXT PRIMARY KEY, host_id TEXT NOT NULL, hash TEXT NOT NULL, resolved_hash TEXT,
+            origin TEXT NOT NULL CHECK (origin IN ('repeat','agent')),
+            agent_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL,
+            local_kind TEXT NOT NULL CHECK (local_kind IN ('project','workspace')), local_id TEXT NOT NULL,
+            occurrences INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending','saved','dismissed','muted','expired')),
+            revision INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER,
+            saved_scope TEXT CHECK (saved_scope IS NULL OR saved_scope IN ('local','host')),
+            UNIQUE (agent_id, turn_id));
+          CREATE UNIQUE INDEX IF NOT EXISTS memory_suggestions_pending ON memory_suggestions(host_id, local_kind, local_id, hash) WHERE status = 'pending';
+          CREATE INDEX IF NOT EXISTS memory_suggestions_hash_idx ON memory_suggestions(host_id, hash, status);
+          CREATE INDEX IF NOT EXISTS memory_suggestions_resolved_idx ON memory_suggestions(host_id, resolved_hash, status)`);
         const existing = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('memories_fts', 'auto_memories_fts')").all().map((row) => row.name));
         db.exec(ftsIndex("memories", "text") + ftsIndex("auto_memories", "normalized"));
         for (const fts of ["memories_fts", "auto_memories_fts"]) if (!existing.has(fts)) db.exec(`INSERT INTO ${fts}(${fts}) VALUES ('rebuild')`);
@@ -314,6 +372,87 @@ export class MemoryService {
       if (changed(row, target)) return { status: "conflict" as const };
       db.prepare(`DELETE FROM auto_memories WHERE ${autoRow}`).run(...key);
       return { status: "deleted" as const };
+    });
+  }
+  recordRepeat(candidate: SuggestionCandidate) {
+    if (!this.db) return { status: "unavailable" as const };
+    const { hostId, local, hash, agentId, turnId, now } = candidate;
+    return this.transaction("BEGIN IMMEDIATE", (db) => {
+      sweepSuggestions(db, now);
+      if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
+      db.prepare("INSERT OR IGNORE INTO repeat_occurrences (host_id, scope_kind, scope_id, hash, agent_id, turn_id, seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(hostId, local.kind, local.id, hash, agentId, turnId, now);
+      const count = Number(db.prepare("SELECT count(*) AS n FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ? AND seen_at_ms >= ?")
+        .get(hostId, local.kind, local.id, hash, now - WINDOW_MS)?.n);
+      if (count < REPEAT_THRESHOLD) return { status: "recorded" as const };
+      if (pendingCount(db, hostId) >= MAX_PENDING_PER_HOST) return { status: "limited" as const };
+      const id = insertSuggestion(db, "repeat", count, candidate);
+      return id ? { status: "suggested" as const, id, dbPath: this.dbPath } : { status: "limited" as const };
+    });
+  }
+  createAgentSuggestion(candidate: SuggestionCandidate) {
+    if (!this.db) return { status: "unavailable" as const };
+    return this.transaction("BEGIN IMMEDIATE", (db) => {
+      sweepSuggestions(db, candidate.now);
+      if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
+      const perSession = Number(db.prepare("SELECT count(*) AS n FROM memory_suggestions WHERE agent_id = ? AND origin = 'agent'").get(candidate.agentId)?.n);
+      if (pendingCount(db, candidate.hostId) >= MAX_PENDING_PER_HOST || perSession >= MAX_AGENT_SUGGESTIONS_PER_SESSION) return { status: "limited" as const };
+      const id = insertSuggestion(db, "agent", 1, candidate);
+      return id ? { status: "suggested" as const, id, dbPath: this.dbPath } : { status: "limited" as const };
+    });
+  }
+  expireUnpublishedSuggestion(dbPath: string | undefined, id: string, now = Date.now()) {
+    const canonical = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+    if (!this.db || !this.dbPath || !dbPath || canonical(this.dbPath) !== canonical(dbPath)) return;
+    this.db.prepare("UPDATE memory_suggestions SET status = 'expired', text = '', revision = revision + 1, resolved_at_ms = ? WHERE id = ? AND status = 'pending' AND revision = 1").run(now, id);
+  }
+  getSuggestion(suggestionId: string, now = Date.now()) {
+    if (!this.db) return { generation: null, suggestion: null };
+    return this.transaction("BEGIN IMMEDIATE", (db) => {
+      sweepSuggestions(db, now);
+      const row = db.prepare("SELECT id, revision, status, text, origin, occurrences, local_kind, saved_scope FROM memory_suggestions WHERE id = ?").get(suggestionId);
+      return {
+        generation: this.generation,
+        suggestion: row ? {
+          id: String(row.id), revision: Number(row.revision), status: String(row.status), text: String(row.text), origin: String(row.origin),
+          occurrences: Number(row.occurrences), localKind: String(row.local_kind), savedScope: row.saved_scope === null ? null : String(row.saved_scope),
+        } : null,
+      };
+    });
+  }
+  resolveSuggestion(input: SuggestionResolution, validate: (text: string) => boolean, hashOf: (hostId: string, text: string) => string, normalizeOf: (text: string) => string, now = Date.now()) {
+    const trimmed = input.action === "save" ? input.text.trim() : "";
+    if (input.action === "save" && (!trimmed || trimmed.length > 240 || !validate(trimmed))) return { status: "invalid" as const };
+    return this.change(input.generation, (db) => {
+      const row = db.prepare("SELECT * FROM memory_suggestions WHERE id = ?").get(input.suggestionId);
+      if (!row) return { status: "not_found" as const };
+      if (row.status !== "pending" || Number(row.revision) !== input.revision) return { status: "conflict" as const };
+      if (Number(row.created_at_ms) <= now - EXPIRE_MS) {
+        db.prepare("UPDATE memory_suggestions SET status = 'expired', text = '', revision = revision + 1, resolved_at_ms = ? WHERE id = ?").run(now, input.suggestionId);
+        return { status: "expired" as const };
+      }
+      const hostId = String(row.host_id);
+      const local = { kind: String(row.local_kind), id: String(row.local_id) };
+      if (input.action === "dismiss") {
+        db.prepare("UPDATE memory_suggestions SET status = 'dismissed', text = '', revision = revision + 1, resolved_at_ms = ? WHERE id = ?").run(now, input.suggestionId);
+        db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ?").run(hostId, local.kind, local.id, String(row.hash));
+        return { status: "dismissed" as const };
+      }
+      if (input.action !== "save") {
+        db.prepare("UPDATE memory_suggestions SET status = 'muted', text = '', revision = revision + 1, resolved_at_ms = ? WHERE id = ? OR (host_id = ? AND hash = ? AND status = 'pending')")
+          .run(now, input.suggestionId, hostId, String(row.hash));
+        db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND hash = ?").run(hostId, String(row.hash));
+        return { status: "muted" as const };
+      }
+      const scope = input.scope === "local" ? local : { kind: "host", id: hostId };
+      const resolvedHash = hashOf(hostId, trimmed);
+      const source = JSON.stringify({ format: "paseo-smem-auto", version: 3, verification: "timeline-card", origin: row.origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id });
+      const result = db.prepare(`INSERT OR IGNORE INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source) VALUES (?, ?, ?, 'preference', ?, ?, ?)`)
+        .run(hostId, scope.kind, scope.id, trimmed, normalizeOf(trimmed), source);
+      db.prepare("UPDATE memory_suggestions SET status = 'saved', text = ?, resolved_hash = ?, saved_scope = ?, revision = revision + 1, resolved_at_ms = ? WHERE id = ?")
+        .run(trimmed, resolvedHash, input.scope, now, input.suggestionId);
+      db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash IN (?, ?)").run(hostId, local.kind, local.id, String(row.hash), resolvedHash);
+      return Number(result.changes) > 0 ? { status: "saved" as const } : { status: "duplicate" as const };
     });
   }
   close() { this.db?.close(); }

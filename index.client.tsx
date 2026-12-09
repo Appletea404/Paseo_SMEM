@@ -2,7 +2,8 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { MemoryPanel } from "./client/memory.tsx";
 import { MemorySettingsScreen } from "./client/settings.tsx";
-import { autoMemorySaved, autoMemorySavedV1 } from "./shared/contracts.ts";
+import { MemorySuggestionCard } from "./client/suggestion.tsx";
+import { autoMemorySaved, autoMemorySavedV1, memorySuggestionItem } from "./shared/contracts.ts";
 
 const savedLabel = "SQLite에 기록되었습니다";
 
@@ -18,5 +19,6 @@ export default function contribute(client: PluginClientContext) {
       <Text style={{ color: theme.colors.foreground }}>{item.data.text}</Text>
     </View>,
   });
+  client.addTimelineRenderer({ ...memorySuggestionItem, Component: MemorySuggestionCard });
   return () => {};
 }
