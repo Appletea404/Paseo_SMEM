@@ -25,6 +25,9 @@ function fixture(t: TestContext, settings = { learn: true, use: false }) {
   t.after(async () => { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); });
   handlers["memory.database"]!({ path: databasePath });
   handlers["memory.auto-settings"]!(settings);
+  // These cases exercise user-reviewed cards, including styles that can now be saved automatically.
+  const { rules } = handlers["memory.style-settings"]!({});
+  handlers["memory.style-settings"]!({ expected: rules, rules: { ...rules, repeatMode: "confirm" } });
   let seq = 0;
   let learnTool: AgentToolDefinition | undefined;
 
@@ -139,7 +142,7 @@ test("a re-run hook for the same turn counts once and stored occurrences hold no
 test("unsafe, short, questioned, command, directive, child, background, scheduled and disabled inputs record nothing", async (t) => {
   const f = fixture(t);
   for (const text of ["토큰은 sk-abcdefghijklmnop 으로 써줘", "E:\\Work 폴더에 저장해줘", "https://example.com 기준으로 답해줘", "존댓말로 짧게 답해줄래?",
-    "짧게 답해", "간결하게답해주세요", "npm test 먼저 돌려줘", "git status", "go test 전체 돌려줘", "make test 먼저 해줘", "docker compose up 실행해줘", "앞으로 존댓말로 짧게 답해줘"]) await f.repeat(text, 3);
+    "다시 해줘", "이거다시해보세요", "npm test 먼저 돌려줘", "git status", "go test 전체 돌려줘", "make test 먼저 해줘", "docker compose up 실행해줘", "앞으로 존댓말로 짧게 답해줘"]) await f.repeat(text, 3);
   for (const agent of [{ parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }, { background: true }, { labels: { "paseo.schedule-id": "s" } }]) {
     await f.repeat("존댓말로 짧게 답해줘", 3, { agent });
   }
@@ -160,7 +163,7 @@ test("saving an edited card stores one automatic memory and blocks both wordings
   assert.deepEqual(f.resolve({ action: "save", ...target, text: "답변은 존댓말로 짧게", scope: "local" }), { status: "conflict" });
   assert.deepEqual(f.resolve({ action: "dismiss", ...target, suggestionId: randomUUID() }), { status: "not_found" });
   const [row] = f.query<{ host_id: string; scope_kind: string; scope_id: string; kind: string; text: string; normalized: string; source: string }>("SELECT * FROM auto_memories");
-  assert.deepEqual({ ...row, source: undefined }, { host_id: "host-a", scope_kind: "project", scope_id: "project-a", kind: "preference", text: "답변은 존댓말로 짧게", normalized: "답변은 존댓말로 짧게", source: undefined });
+  assert.deepEqual({ ...row, source: undefined }, { host_id: "host-a", scope_kind: "project", scope_id: "project-a", kind: "style", text: "답변은 존댓말로 짧게", normalized: "답변은 존댓말로 짧게", source: undefined });
   const source = JSON.parse(row!.source);
   assert.deepEqual([source.verification, source.version, source.origin, source.suggestionId], ["timeline-card", 3, "repeat", target.suggestionId]);
   assert.equal(row!.source.includes("존댓말"), false);

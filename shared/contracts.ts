@@ -31,6 +31,24 @@ export const getProposal = defineRpc({ name: "memory.proposal", input: z.object(
 export const setDatabase = defineRpc({ name: "memory.database", input: z.object({ path: z.string().trim().min(1) }), output: z.object({ configured: z.boolean() }) });
 export const autoSettingsSchema = z.object({ learn: z.boolean(), use: z.boolean() }).strict();
 export const autoSettings = defineRpc({ name: "memory.auto-settings", input: autoSettingsSchema.partial(), output: autoSettingsSchema });
+export const triggerSchema = z.string().min(2).max(32).regex(/^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u);
+export const styleRulesSchema = z.object({
+  triggers: z.array(triggerSchema).max(12).refine((values) =>
+    new Set(values.map((value) => value.normalize("NFKC").toLowerCase())).size === values.length),
+  repeatMode: z.enum(["auto", "confirm", "off"]),
+  threshold: z.number().int().min(2).max(5),
+}).strict();
+export type StyleRules = z.infer<typeof styleRulesSchema>;
+export const defaultStyleRules: StyleRules = {
+  triggers: ["앞으로", "앞으로도", "앞으로는", "다음부터", "다음부터는", "이제부터", "항상"],
+  repeatMode: "auto",
+  threshold: 3,
+};
+export const styleSettings = defineRpc({
+  name: "memory.style-settings",
+  input: z.union([z.object({}).strict(), z.object({ expected: styleRulesSchema, rules: styleRulesSchema }).strict()]),
+  output: z.object({ rules: styleRulesSchema, conflict: z.boolean() }),
+});
 export const autoLearnInput = z.object({ kind: z.enum(["preference", "procedure"]), text: z.string().trim().min(1).max(240), suggest: z.literal(true).optional() }).strict();
 export const autoLookupInput = z.object({ query: z.string().trim().min(2).max(100) }).strict();
 export const autoMemorySavedV1 = { kind: "auto-memory-saved", version: 1, schema: z.object({}).strict() } as const;
@@ -49,7 +67,7 @@ export const memoryStatus = defineRpc({
     autoMemory: autoSettingsSchema,
   }),
 });
-const memoryKindSchema = z.enum(["approved", "auto"]);
+const memoryKindSchema = z.enum(["approved", "auto", "style"]);
 export const managedMemorySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string(), pinned: z.boolean(), pinnable: z.boolean(), created: z.boolean() }),
   z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), sourceHash: z.string() }),

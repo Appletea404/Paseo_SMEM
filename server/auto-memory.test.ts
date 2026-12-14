@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
+import { defaultStyleRules, styleSettings, type StyleRules } from "../shared/contracts.ts";
 
 const scratch = tmpdir();
 const preference = "Include the exact failing test name in failure reports.";
@@ -72,6 +73,21 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
   service.handlers["memory.database"]!({ path: databasePath });
   service.handlers["memory.auto-settings"]!(settings);
   const session = interaction();
+  async function complete(text: string, turnId: string) {
+    session.agent.activeTurn = { turnId };
+    session.setUser(text);
+    Object.assign(session.agent, { activeTurn: null });
+    await service.hooks["agent.turn.after"]!({ agent: session.agent, turnId, outcome: { kind: "completed" } }, session.environment);
+  }
+  function rules(changes?: Partial<StyleRules>) {
+    const settings = service.handlers["memory.style-settings"]!;
+    const { rules: current } = styleSettings.output.parse(settings({}));
+    if (!changes) return current;
+    const result = styleSettings.output.parse(settings(styleSettings.input.parse({ expected: current, rules: { ...current, ...changes } })));
+    assert.equal(result.conflict, false);
+    return result.rules;
+  }
+  const list = (kind = "style") => service.handlers["memory.search"]!({ kind, query: "" });
   const open = () => service.hooks["agent.open.before"]!({ request: session.request }, session.environment);
   const { tools }: { tools: AgentToolDefinition[] } = await open();
   async function call(name: string, input: object) {
@@ -79,11 +95,190 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     const result = await tool.execute(tool.input.parse(input), session.environment as unknown as Parameters<AgentToolDefinition["execute"]>[1]);
     return result.structuredContent;
   }
-  return { ...service, ...session, open, configPath, databasePath,
+  return { ...service, ...session, open, configPath, databasePath, complete, rules, list,
     learn: async (text = preference, kind = "preference") => (await call("memory_auto_learn", { text, kind }) as { status: string }).status,
     lookup: async (query = "failing test") => (await call("memory_auto_lookup", { query }) as { memories: { text: string; scope: string }[] }).memories,
   };
 }
+
+test("short Korean cues store just the instruction once and reuse it in the same project", async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(f.rules(), defaultStyleRules);
+  await f.complete("앞으로 존댓말로", "t1");
+  await f.complete("앞으로도, 존댓말로 답해 주세요!", "t2");
+  await f.complete("앞으로는: 표로 정리해줘", "t3");
+  await f.complete("다음부터는 한국어로", "t4");
+  assert.deepEqual(f.notices.map((item) => item.data), [{ text: "존댓말로" }, { text: "표로 정리해줘" }, { text: "한국어로" }]);
+  assert.equal(f.list().total, 3);
+  const startup = async () => (await f.open()).appendSystemPrompt.join("\n");
+  assert.match(await startup(), /존댓말로/);
+  f.workspace.projectId = "other";
+  assert.doesNotMatch(await startup(), /존댓말로/);
+  await f.complete("앞으로도 모든 프로젝트에서 짧게 답해줘", "host");
+  f.workspace.projectId = "project-a";
+  assert.match(await startup(), /짧게 답해줘/);
+  f.handlers["memory.auto-settings"]!({ use: false });
+  assert.doesNotMatch(await startup(), /짧게 답해줘|존댓말로/);
+});
+
+test("equivalent Korean styles count distinct completed turns and save once at the default threshold", async (t) => {
+  const f = await fixture(t);
+  await f.complete("짧게 답해", "t1");
+  await f.complete("짧게 답해", "t1");
+  await f.complete("간결하게답해주세요", "t2");
+  assert.equal(f.list().total, 0);
+  assert.equal(f.notices.length, 0);
+  f.workspace.projectId = "other";
+  await f.complete("간단히 답해 주세요", "t3");
+  assert.equal(f.list().total, 0);
+  f.workspace.projectId = "project-a";
+  await f.complete("답변은 짧게 해주세요.", "t4");
+  await f.complete("간략하게 답변해주세요", "t5");
+  assert.equal(f.list().total, 1);
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: "답변은 짧게 해주세요." }]);
+  const db = new DatabaseSync(f.databasePath, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT source FROM auto_memories").all();
+    assert.equal(JSON.parse(String(rows[0]!.source)).occurrences, 3);
+    const pending = db.prepare("SELECT * FROM repeat_occurrences").all();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.scope_id, "other");
+    assert.doesNotMatch(JSON.stringify(pending), /간단히/);
+  } finally { db.close(); }
+});
+
+test("style rules persist independently, reject invalid inputs and detect concurrent edits", async (t) => {
+  const f = await fixture(t);
+  const previous = f.rules();
+  const rules = f.rules({ triggers: ["계속해서", "계속해서 꼭"], threshold: 2 });
+  const conflict = f.handlers["memory.style-settings"]!({ expected: previous, rules: { ...previous, repeatMode: "off" } });
+  assert.deepEqual(conflict, { rules, conflict: true });
+  for (const invalid of [{ threshold: 1 }, { threshold: 6 }, { threshold: 2.5 }, { repeatMode: "random" },
+    { triggers: ["forward", "FORWARD"] }, { triggers: ["한"] }, { triggers: ["앞으로.*"] },
+    { triggers: ["한글\n말머리"] }, { triggers: ["가".repeat(33)] }, { triggers: Array.from({ length: 13 }, (_, i) => `규칙${i}`) }]) {
+    assert.equal(styleSettings.input.safeParse({ expected: previous, rules: { ...rules, ...invalid } }).success, false);
+  }
+  f.handlers["memory.auto-settings"]!({ use: false });
+  const reopened = harness(f.configPath);
+  try {
+    assert.deepEqual(reopened.handlers["memory.style-settings"]!({}), { rules, conflict: false });
+    assert.equal(reopened.handlers["memory.status"]!({}).connectedPath, f.databasePath);
+    assert.deepEqual(reopened.handlers["memory.auto-settings"]!({}), { learn: true, use: false });
+  } finally { reopened.cleanup(); }
+  await f.complete("앞으로도 존댓말로 답해주세요", "t1");
+  await f.complete("계속해서도 존댓말로 답해주세요", "t2");
+  assert.equal(f.list("auto").total, 0);
+  await f.complete("계속해서 꼭：존댓말로", "t3");
+  assert.equal(f.list().memories[0].text, "존댓말로");
+  f.rules({ triggers: [], repeatMode: "off" });
+  await f.complete("계속해서 한국어로 답해주세요", "t4");
+  assert.equal(f.list("auto").total, 1);
+});
+
+test("repeat modes, explicit directives and the master learning switch are independent", async (t) => {
+  const f = await fixture(t);
+  f.rules({ repeatMode: "off", threshold: 2 });
+  for (let i = 0; i < 4; i++) await f.complete("존댓말로 답해 주세요", `off-${i}`);
+  assert.equal(f.notices.length, 0);
+  await f.complete("앞으로 한국어로 답해", "direct");
+  assert.equal(f.list().total, 1);
+  f.rules({ repeatMode: "confirm" });
+  await f.complete("존댓말로 답해 주세요", "ask1");
+  assert.equal(f.notices.length, 1);
+  await f.complete("높임말로 답해", "ask2");
+  assert.equal(f.notices[1]!.kind, "memory-suggestion");
+  assert.equal(f.list().total, 1);
+  f.rules({ repeatMode: "auto" });
+  await f.complete("표로 정리해줘", "style1");
+  await f.complete("표로 보여주세요", "style2");
+  assert.equal(f.list().total, 2);
+  await f.complete("코드 변경 부분만 찾아주세요", "task1");
+  await f.complete("코드 변경 부분만 찾아주세요", "task2");
+  assert.equal(f.notices.at(-1)!.kind, "memory-suggestion");
+  assert.equal(f.list("auto").total, 2);
+  f.handlers["memory.auto-settings"]!({ learn: false });
+  await f.complete("앞으로 영어로 답해", "paused");
+  assert.equal(f.list().total, 2);
+});
+
+test("questions, examples, private data and one-off instructions do not become automatic styles", async (t) => {
+  const f = await fixture(t);
+  for (const [i, text] of ["앞으로도", "앞으로도 존댓말로 답할까요?", "앞으로 어떻게 될까요", "앞으로는 이번만 간략하게 답해줘",
+    "앞으로 오늘만 존댓말로 답해주세요", "앞으로 비밀번호를 예시에 적어줘", "앞으로 user@example.com 으로 보내줘",
+    "앞으로 한국어로 답해줘\n두 번째 요청", "앞으로 이 내용은 기억하지 마세요", "‘앞으로 존댓말로’는 예시입니다",
+    "앞으로가 아니라 뒤로 이동해 주세요", "앞으로도움이 되는 상황을 알려줘", "이 문장의 ‘존댓말’과 ‘반말’을 비교해 주세요",
+    "앞으로 3개월 일정을 정리해줘", "앞으로 할 일을 정리해 주세요", "앞으로 API 키를 표시해주세요"].entries()) {
+    await f.complete(text, String(i));
+  }
+  assert.equal(f.list("auto").total, 0);
+  assert.deepEqual(f.notices, []);
+});
+
+test("Korean length variants and unrelated actions remain separate across the five-turn threshold", async (t) => {
+  const f = await fixture(t);
+  f.rules({ threshold: 5 });
+  for (const [i, request] of ["세 줄 이내로 답해줘", "3줄 이내로", "3줄로 답해줘", "답변은 세 줄 이내로 작성해 주세요", "세 줄 이하로 답해"].entries())
+    await f.complete(request, String(i));
+  assert.equal(f.list().total, 0);
+  await f.complete("3줄 이내로 답해줘", "last");
+  assert.equal(f.list().total, 1);
+  await f.complete("앞으로 핵심만", "key");
+  await f.complete("앞으로 존댓말만 사용해", "tone");
+  assert.equal(f.list().total, 3);
+});
+
+test("a long turn recovers its directive from the full turn without using another turn", async (t) => {
+  const f = await fixture(t);
+  const requests: object[] = [];
+  f.handle.timeline.refetch = async (options) => {
+    requests.push(options);
+    if ("wholeTurns" in options) return { ...f.page, agent: f.agent };
+    const entries = Array.from({ length: 48 }, (_, i) => f.entry({ type: "assistant_message", text: "work" }, i + 2, "long"));
+    return { ...f.page, entries, agent: f.agent };
+  };
+  await f.complete("앞으로도 존댓말로", "long");
+  assert.deepEqual(requests.at(-1), { projection: "canonical", direction: "tail", limit: 1, wholeTurns: true });
+  assert.equal(f.list().total, 1);
+});
+
+test("a style edit stays visible, changes future startup and can be deleted even after a reload", async (t) => {
+  const f = await fixture(t);
+  await f.complete("앞으로도 존댓말로", "once");
+  const initial = f.list();
+  const target = (item: any, generation: string) => ({ kind: "auto", generation, rowid: item.rowid, hostId: item.hostId,
+    scope: item.scope, expectedText: item.text, expectedSourceHash: item.sourceHash });
+  const before = target(initial.memories[0], initial.generation);
+  const text = "검토 결과는 두 문장으로 설명해 주세요.";
+  assert.deepEqual(f.handlers["memory.edit"]!({ ...before, text }), { status: "updated" });
+  assert.deepEqual(f.handlers["memory.delete"]!(before), { status: "conflict" });
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /검토 결과는 두 문장/);
+  f.handlers["memory.database"]!({ path: f.databasePath });
+  const current = f.list();
+  assert.equal(current.memories[0].text, text);
+  assert.deepEqual(f.handlers["memory.delete"]!(target(current.memories[0], current.generation)), { status: "deleted" });
+  assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /검토 결과는 두 문장|존댓말/);
+});
+
+test("old style preferences are filtered before the list limit and reused only when eligible", async (t) => {
+  const f = await fixture(t);
+  const db = new DatabaseSync(f.databasePath);
+  try {
+    const insert = db.prepare("INSERT INTO auto_memories VALUES (?, ?, ?, 'preference', ?, ?, 'legacy')");
+    insert.run("host-a", "project", "project-a", "존댓말로 답해주세요", "존댓말로 답해주세요");
+    insert.run("host-b", "project", "project-a", "영어로 답해주세요", "영어로 답해주세요");
+    for (let i = 0; i < 55; i++) insert.run("host-a", "project", "project-a", `Preference ${i}`, `preference ${i}`);
+  } finally { db.close(); }
+  const rows = f.list();
+  assert.equal(rows.total, 2);
+  assert.equal(rows.memories[1].category, "style");
+  assert.equal(f.list("auto").memories.length, 50);
+  const prompt = (await f.open()).appendSystemPrompt.join("\n");
+  assert.match(prompt, /존댓말로/);
+  assert.doesNotMatch(prompt, /영어로|Preference 5/);
+  f.agent.labels["smem-auto"] = "off";
+  f.request.labels = {};
+  assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /존댓말로/);
+});
 
 test("a completed turn posts the exact stored preference in one chat notice", async (t) => {
   const f = await fixture(t);

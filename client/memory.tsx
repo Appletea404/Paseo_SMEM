@@ -18,9 +18,9 @@ const ko = {
   autoLoading: "자동 기억 설정을 불러오는 중입니다.",
   autoFailed: "자동 기억 설정을 처리하지 못했습니다.",
   autoLearn: "자동 학습",
-  autoLearnHint: "최상위 대화의 명확한 지속 지시와 검증된 절차를 자동으로 저장합니다.",
+  autoLearnHint: "대화가 끝나면 지속적인 요청과 검증된 절차를 기억합니다.",
   autoUse: "자동 재사용",
-  autoUseHint: "에이전트가 현재 프로젝트와 호스트 공통 자동 기억을 필요할 때 검색합니다.",
+  autoUseHint: "새 대화에 관련 스타일을 최대 5개 전달하고, 필요한 기억을 검색합니다.",
 };
 
 const en: typeof ko = {
@@ -37,14 +37,16 @@ const en: typeof ko = {
   autoLearn: "Automatic learning",
   autoLearnHint: "Saves clear lasting directives and verified procedures from top-level conversations.",
   autoUse: "Automatic reuse",
-  autoUseHint: "Agents search automatic memories for the current project and shared host memories when needed.",
+  autoUseHint: "New conversations receive up to five relevant styles. Agents can search for other memories when needed.",
 };
 
 const dictionaries = { ko, en };
 
-type DatabaseSettingsProps = Pick<PluginHostProps, "theme" | "layout"> & { language?: Language; initialPath?: string; onChanged?: () => void };
+type DatabaseSettingsProps = Pick<PluginHostProps, "theme" | "layout"> & {
+  language?: Language; initialPath?: string; onChanged?: () => void; section?: "connection" | "automatic" | "both";
+};
 
-export function DatabaseSettings({ theme, layout, language = "ko", initialPath, onChanged }: DatabaseSettingsProps) {
+export function DatabaseSettings({ theme, layout, language = "ko", initialPath, onChanged, section = "both" }: DatabaseSettingsProps) {
   const configure = useRpc(setDatabase);
   const configureAuto = useRpc(autoSettings);
   const [path, setPath] = useState(initialPath ?? "");
@@ -56,10 +58,11 @@ export function DatabaseSettings({ theme, layout, language = "ko", initialPath, 
   const muted = theme.colors.foregroundMuted;
   useEffect(() => { if (initialPath) setPath(initialPath); }, [initialPath]);
   useEffect(() => {
+    if (section === "connection") return;
     let active = true;
     void configureAuto({}).then((settings) => { if (active) setAutomatic(settings); }, () => { if (active) setAutoError(true); });
     return () => { active = false; };
-  }, [configureAuto]);
+  }, [configureAuto, section]);
   async function toggleAuto(key: "learn" | "use") {
     if (!automatic || saving) return;
     setSaving(true);
@@ -70,18 +73,18 @@ export function DatabaseSettings({ theme, layout, language = "ko", initialPath, 
   }
   const compact = layout.compact;
   return <>
-    <SettingRow theme={theme} compact={compact} title={t.pathTitle} description={t.pathHint}>
+    {section !== "automatic" && <SettingRow theme={theme} compact={compact} title={t.pathTitle} description={t.pathHint}>
       <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
         <Field theme={theme} value={path} onChangeText={setPath} placeholder={t.pathPlaceholder} style={{ flex: compact ? undefined : 1 }} />
-        <ActionButton theme={theme} label={t.open} variant="primary" size="md"
+        <ActionButton theme={theme} label={t.open} variant="primary" size="md" disabled={!path.trim()}
           onPress={() => void (async () => { try { await configure({ path }); setMessage({ kind: "configured" }); onChanged?.(); } catch (e) { setMessage({ kind: "error", detail: String(e) }); } })()} />
       </View>
       {message
         ? <Banner theme={theme} tone={message.kind === "error" ? "danger" : "success"} text={message.kind === "error" ? t.error(message.detail) : t.configured} />
         : <Text style={{ color: muted, fontSize: 13 }}>{initialPath ? t.alreadyConfigured : t.notConfigured}</Text>}
-    </SettingRow>
-    <Divider theme={theme} />
-    {!automatic && !autoError && <SettingRow theme={theme} compact={compact} description={t.autoLoading} />}
+    </SettingRow>}
+    {section === "both" && <Divider theme={theme} />}
+    {section !== "connection" && !automatic && !autoError && <SettingRow theme={theme} compact={compact} description={t.autoLoading} />}
     {automatic && <>
       <SwitchRow theme={theme} compact={compact} title={t.autoLearn} description={t.autoLearnHint} value={automatic.learn} disabled={saving} onToggle={() => void toggleAuto("learn")} />
       <Divider theme={theme} />

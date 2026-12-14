@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { candidateSchema, proposalSchema } from "../shared/contracts.ts";
-import { normalized, safeText } from "./auto-memory.ts";
+import { normalized, repeatKey, safeText } from "./auto-memory.ts";
+import { styleKey } from "./style.ts";
 import { sameContext, scopeId } from "./context.ts";
 import type { z } from "zod";
 
@@ -27,6 +28,8 @@ const settingsEdited = "CASE WHEN json_valid(source) THEN json_extract(source, '
 const editedOriginal = `CASE WHEN json_valid(source) THEN CASE WHEN json_extract(source, '$.verification') = 'settings-edit'
   AND json_extract(source, '$.format') = ? AND json_extract(source, '$.version') = ? THEN json_extract(source, '$.original') END END AS original`;
 const autoRow = "rowid = ? AND host_id = ? AND scope_kind = ? AND scope_id = ?";
+// Recognize styles stored as preferences by earlier versions without rewriting the database.
+const styleRow = "(kind = 'style' OR (kind = 'preference' AND smem_style(text) IS NOT NULL))";
 
 function ftsIndex(table: string, column: string) {
   const fts = `${table}_fts`;
@@ -76,7 +79,6 @@ export function verificationOf(source: string) {
   } catch { return "legacy"; }
 }
 
-const REPEAT_THRESHOLD = 3;
 const WINDOW_MS = 30 * 86_400_000;
 const EXPIRE_MS = 7 * 86_400_000;
 const MAX_PENDING_PER_HOST = 5;
@@ -91,13 +93,21 @@ function sweepSuggestions(db: DatabaseSync, now: number) {
   db.prepare("DELETE FROM repeat_occurrences WHERE seen_at_ms < ?").run(now - WINDOW_MS);
 }
 
-function isSuppressed(db: DatabaseSync, { hostId, local, hash, normalizedText, now }: SuggestionCandidate) {
+function isSuppressed(db: DatabaseSync, { hostId, local, hash, text, normalizedText, now }: SuggestionCandidate) {
   if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND normalized = ?
     AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))`).get(hostId, normalizedText, local.kind, local.id, hostId)) return true;
-  return Boolean(db.prepare(`SELECT 1 FROM memory_suggestions WHERE host_id = ? AND (hash = ? OR resolved_hash = ?) AND (status = 'muted'
+  // Existing dismissed and muted cards used the literal wording before style matching.
+  const legacy = sourceHash(JSON.stringify([hostId, repeatKey(text)]));
+  return Boolean(db.prepare(`SELECT 1 FROM memory_suggestions WHERE host_id = ? AND (hash IN (?, ?) OR resolved_hash IN (?, ?)) AND (status = 'muted'
     OR (status = 'pending' AND local_kind = ? AND local_id = ?)
     OR (status IN ('dismissed', 'saved') AND resolved_at_ms > ? AND ((local_kind = ? AND local_id = ?) OR saved_scope = 'host')))`)
-    .get(hostId, hash, hash, local.kind, local.id, now - WINDOW_MS, local.kind, local.id));
+    .get(hostId, hash, legacy, hash, legacy, local.kind, local.id, now - WINDOW_MS, local.kind, local.id));
+}
+
+function sameStyle(db: DatabaseSync, host: string, scope: { kind: string; id: string }, text: string, except?: number) {
+  const key = styleKey(text);
+  return key && db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
+    AND rowid <> ? AND kind IN ('style','preference') AND smem_style(text) = ?`).get(host, scope.kind, scope.id, except ?? 0, key);
 }
 
 function insertSuggestion(db: DatabaseSync, origin: "repeat" | "agent", occurrences: number, { hostId, local, hash, text, agentId, turnId, now }: SuggestionCandidate) {
@@ -130,6 +140,7 @@ export class MemoryService {
     let journalMode: string;
     try {
       db.function("smem_lower", { deterministic: true }, (value) => typeof value === "string" ? foldCase(value) : null);
+      db.function("smem_style", { deterministic: true }, (value) => typeof value === "string" ? styleKey(value) ?? null : null);
       db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -244,12 +255,21 @@ export class MemoryService {
       ORDER BY m.rowid DESC LIMIT 5`).all(hostId);
     return rows.map((r) => String(r.text));
   }
-  saveAuto(hostId: string, scope: { kind: string; id: string }, kind: string, text: string, normalized: string, source: string) {
+  saveAuto(hostId: string, scope: { kind: string; id: string }, kind: string, text: string, normalized: string, source: string): "saved" | "duplicate" | "unavailable" {
     if (!this.db) return "unavailable";
+    if (kind === "style" && sameStyle(this.db, hostId, scope, text)) return "duplicate";
     const result = this.db.prepare(`INSERT INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (host_id, scope_kind, scope_id, normalized) DO NOTHING`)
       .run(hostId, scope.kind, scope.id, kind, text, normalized, source);
     return result.changes ? "saved" : "duplicate";
+  }
+  startupStyles(hostId: string, local: { kind: string; id: string }) {
+    if (!this.db) return [];
+    return this.db.prepare(`SELECT text, ${settingsEdited} AS edited FROM auto_memories WHERE host_id = ? AND ${styleRow}
+      AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))
+      ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId)
+      .filter((row) => safeText(String(row.text)) && (row.edited || styleKey(String(row.text))))
+      .map((row) => String(row.text));
   }
   lookupAuto(hostId: string, local: { kind: string; id: string }, query: string) {
     if (!this.db) return [];
@@ -280,8 +300,9 @@ export class MemoryService {
       },
     };
   }
-  search(kind: "approved" | "auto", query: string, limit = 50, scope?: { kind: string; id?: string }) {
-    const scopeSql = scope ? ` AND scope_kind = ?${scope.id === undefined ? "" : " AND scope_id = ?"}` : "";
+  search(kind: "approved" | "auto" | "style", query: string, limit = 50, scope?: { kind: string; id?: string }) {
+    const styleSql = kind === "style" ? ` AND ${styleRow}` : "";
+    const scopeSql = styleSql + (scope ? ` AND scope_kind = ?${scope.id === undefined ? "" : " AND scope_id = ?"}` : "");
     const scopeParams = scope ? (scope.id === undefined ? [scope.kind] : [scope.kind, scope.id]) : [];
     return this.transaction("BEGIN", (db) => {
       if (kind === "approved") {
@@ -299,7 +320,7 @@ export class MemoryService {
       const total = Number(db.prepare(`SELECT count(*) AS n FROM auto_memories WHERE 1${scopeSql}${filter.sql}`).get(...params)?.n);
       const memories = db.prepare(`SELECT rowid, host_id, scope_kind, scope_id, kind, text, source, ${settingsEdited} AS edited
         FROM auto_memories WHERE 1${scopeSql}${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...params, limit)
-        .map((row) => ({ kind: "auto" as const, rowid: Number(row.rowid), hostId: String(row.host_id), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text), category: String(row.kind), startup: false as const, edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
+        .map((row) => ({ kind: "auto" as const, rowid: Number(row.rowid), hostId: String(row.host_id), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text), category: row.kind === "preference" && styleKey(String(row.text)) ? "style" : String(row.kind), startup: false as const, edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
       return { generation: this.generation, total, truncated: total > memories.length, memories };
     });
   }
@@ -344,10 +365,13 @@ export class MemoryService {
     const key = [target.rowid, target.hostId, target.scope.kind, target.scope.id];
     try {
       return this.change(target.generation, (db) => {
-        const row = db.prepare(`SELECT text, source, ${editedOriginal} FROM auto_memories WHERE ${autoRow}`).get("paseo-smem-auto", 2, ...key);
+        const row = db.prepare(`SELECT kind, text, source, ${editedOriginal} FROM auto_memories WHERE ${autoRow}`).get("paseo-smem-auto", 2, ...key);
         if (!row) return { status: "not_found" as const };
         if (changed(row, target)) return { status: "conflict" as const };
-        db.prepare(`UPDATE auto_memories SET text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(text, normalized(text), editedSource("paseo-smem-auto", 2, row), ...key);
+        const kind = row.kind === "procedure" ? "procedure" :
+          row.kind === "style" || styleKey(String(row.text)) || styleKey(text) ? "style" : "preference";
+        if (kind === "style" && sameStyle(db, target.hostId, target.scope, text, target.rowid)) return { status: "duplicate" as const };
+        db.prepare(`UPDATE auto_memories SET kind = ?, text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(kind, text, normalized(text), editedSource("paseo-smem-auto", 2, row), ...key);
         return { status: "updated" as const };
       });
     } catch (error) {
@@ -374,17 +398,24 @@ export class MemoryService {
       return { status: "deleted" as const };
     });
   }
-  recordRepeat(candidate: SuggestionCandidate) {
+  recordRepeat(candidate: SuggestionCandidate, threshold: number, autoSave: boolean) {
     if (!this.db) return { status: "unavailable" as const };
     const { hostId, local, hash, agentId, turnId, now } = candidate;
     return this.transaction("BEGIN IMMEDIATE", (db) => {
       sweepSuggestions(db, now);
-      if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
+      if (isSuppressed(db, candidate) || sameStyle(db, hostId, local, candidate.text)
+        || sameStyle(db, hostId, { kind: "host", id: hostId }, candidate.text)) return { status: "duplicate" as const };
       db.prepare("INSERT OR IGNORE INTO repeat_occurrences (host_id, scope_kind, scope_id, hash, agent_id, turn_id, seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(hostId, local.kind, local.id, hash, agentId, turnId, now);
       const count = Number(db.prepare("SELECT count(*) AS n FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ? AND seen_at_ms >= ?")
         .get(hostId, local.kind, local.id, hash, now - WINDOW_MS)?.n);
-      if (count < REPEAT_THRESHOLD) return { status: "recorded" as const };
+      if (count < threshold) return { status: "recorded" as const };
+      if (autoSave) {
+        const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, verification: "repeat", occurrences: count, agentId, turnId, savedId: randomUUID() });
+        const status = this.saveAuto(hostId, local, "style", candidate.text, candidate.normalizedText, source);
+        db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ?").run(hostId, local.kind, local.id, hash);
+        return { status };
+      }
       if (pendingCount(db, hostId) >= MAX_PENDING_PER_HOST) return { status: "limited" as const };
       const id = insertSuggestion(db, "repeat", count, candidate);
       return id ? { status: "suggested" as const, id, dbPath: this.dbPath } : { status: "limited" as const };
@@ -447,12 +478,11 @@ export class MemoryService {
       const scope = input.scope === "local" ? local : { kind: "host", id: hostId };
       const resolvedHash = hashOf(hostId, trimmed);
       const source = JSON.stringify({ format: "paseo-smem-auto", version: 3, verification: "timeline-card", origin: row.origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id });
-      const result = db.prepare(`INSERT OR IGNORE INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source) VALUES (?, ?, ?, 'preference', ?, ?, ?)`)
-        .run(hostId, scope.kind, scope.id, trimmed, normalizeOf(trimmed), source);
+      const status = this.saveAuto(hostId, scope, styleKey(trimmed) ? "style" : "preference", trimmed, normalizeOf(trimmed), source);
       db.prepare("UPDATE memory_suggestions SET status = 'saved', text = ?, resolved_hash = ?, saved_scope = ?, revision = revision + 1, resolved_at_ms = ? WHERE id = ?")
         .run(trimmed, resolvedHash, input.scope, now, input.suggestionId);
       db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash IN (?, ?)").run(hostId, local.kind, local.id, String(row.hash), resolvedHash);
-      return Number(result.changes) > 0 ? { status: "saved" as const } : { status: "duplicate" as const };
+      return { status: status === "saved" ? "saved" as const : "duplicate" as const };
     });
   }
   close() { this.db?.close(); }

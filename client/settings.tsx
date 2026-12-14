@@ -4,14 +4,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
 import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus } from "../shared/contracts.ts";
-import { ActionButton, Badge, Banner, Disclosure, Divider, Field, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
+import { ActionButton, Badge, Banner, Disclosure, Divider, Field, font, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import { DatabaseSettings, type Language } from "./memory.tsx";
+import { StyleRuleEditor } from "./style-rules.tsx";
 
 type Theme = PluginSurfaceProps["theme"];
 type Status = z.output<typeof memoryStatus.output>;
 type SearchResult = z.output<typeof memorySearch.output>;
 type Managed = SearchResult["memories"][number];
-type Kind = Managed["kind"];
+type Kind = Managed["kind"] | "style";
+type Page = "rules" | "memories" | "connection";
 type ScopeKind = "host" | "project" | "workspace";
 type ScopeFilter = { kind: ScopeKind; id?: string } | undefined;
 type Target = { id: string; name: string };
@@ -26,8 +28,12 @@ const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
 const successOutcomes = new Set<Outcome>(["updated", "deleted", "created", "pinned", "unpinned"]);
 
 const ko = {
-  sections: { general: "일반", database: "연결 및 자동 기억", create: "기억 추가", manage: "기억 관리", guide: "사용 안내" },
-  language: { title: "언어", hint: "이 화면에 표시할 언어입니다." },
+  sections: { title: "장기기억", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
+  pages: { rules: "저장 규칙", memories: "저장된 기억", connection: "연결·안내" },
+  connect: "기억을 저장하려면 먼저 ‘연결·안내’에서 DB를 열어 주세요.",
+  paused: "자동 학습이 꺼져 있습니다. 규칙을 적용하려면 위에서 자동 학습을 켜 주세요.",
+  empty: "저장된 스타일이 없습니다. ‘저장 규칙’에 등록한 말머리로 답변 방식을 요청해 보세요.",
+  styleHint: "저장된 문구를 수정하거나 삭제할 수 있습니다. 이미 열린 대화에는 이전 문구가 남을 수 있습니다.",
   status: {
     connection: "연결 상태", connected: "연결됨", failed: "연결 오류", unset: "미설정", error: "오류", dbPath: "DB 경로",
     mismatch: (configured: string, connected: string) => `설정된 경로와 실제 연결된 경로가 다릅니다. 설정: ${configured} · 연결: ${connected}`,
@@ -44,10 +50,10 @@ const ko = {
   },
   selections: { applied: "선택 적용", criteria_unset: "선택 기준 미설정" },
   scopes: { host: "호스트", project: "프로젝트", workspace: "워크스페이스" },
-  categories: { preference: "선호", procedure: "절차" },
+  categories: { preference: "선호", procedure: "절차", style: "스타일" },
   badges: { startup: "자동 전달 후보", pinned: "고정됨", created: "이 화면에서 추가", edited: "수정됨 · 시작 전달 제외", manual: "수정됨" },
   buttons: {
-    refresh: "새로고침", approved: "승인 기억", auto: "자동 기억", search: "검색", save: "저장", cancel: "취소", confirmDelete: "삭제 확인",
+    refresh: "새로고침", approved: "승인 기억", auto: "자동 전체", style: "스타일", search: "검색", save: "저장", cancel: "취소", confirmDelete: "삭제 확인",
     edit: "수정", remove: "삭제", pin: "고정", unpin: "고정 해제", add: "추가", all: "전체",
   },
   manage: { kind: "종류", scope: "범위", target: "대상", search: "검색" },
@@ -78,17 +84,21 @@ const ko = {
     missing_target: "선택한 호스트·프로젝트·워크스페이스를 찾을 수 없습니다.",
   },
   guide: {
-    kinds: { label: "기억 종류", text: "승인 기억은 대화에서 확인을 거쳤거나 이 화면에서 추가한 기억입니다. 자동 기억은 분명한 지속 지시나 검증된 절차에서 저장되며 위의 자동 학습·자동 재사용 스위치로 제어합니다. 자동 기억을 수정할 때는 짧은 한 줄이어야 하고 민감 정보나 일회성 표현은 쓸 수 없습니다. 같은 프로젝트나 워크스페이스에서 말머리 없는 짧은 요청이 30일 안에 3번 반복되거나 AI가 반복 요청을 정리해 제안하면, 대화창에 수정 가능한 확인 카드가 표시되고 저장을 눌러야 자동 기억이 됩니다. 반복 횟수는 요청 원문 없이 해시로만 집계합니다." },
+    kinds: { label: "기억 종류", text: "등록한 말머리 뒤에 짧은 지시를 한 줄로 적어 주세요. 반복 요청은 저장 규칙에서 횟수와 처리 방식을 선택할 수 있습니다. 횟수는 원문 없이 해시로 집계합니다. 질문·일회성 요청·민감한 정보는 자동 저장에서 제외합니다." },
     scope: { label: "범위", text: "기억은 호스트·프로젝트·워크스페이스 범위로 저장되며, 같은 DB와 범위를 쓰는 모든 사람과 세션이 함께 영향을 받습니다. 비밀번호나 토큰 같은 민감 정보는 입력하지 마세요. 직접 추가한 기억은 자동으로 걸러지지 않습니다." },
-    startup: { label: "시작 전달", text: "새 최상위 대화형 세션이 시작되면 해당 호스트의 고정 기억(최대 5개)이 전달됩니다. 고정이 없으면 대화에서 승인한 800자 이하 최근 호스트 기억(최대 5개)을 자동으로 고릅니다. 나머지는 필요할 때 조회합니다. 하위 세션에는 시작 전달·기억 제안·자동 기억 도구 없이 조회(memory_lookup)만 제공됩니다." },
+    startup: { label: "새 대화", text: "자동 재사용을 켜면 새 대화에 프로젝트 또는 워크스페이스와 이 호스트의 스타일을 최대 5개 전달합니다. 승인 기억은 호스트 고정 항목을 우선하고, 고정 항목이 없으면 대화에서 승인한 최근 호스트 기억 중 800자 이하를 최대 5개 전달합니다. 하위 세션에는 자동 전달하지 않습니다." },
     authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
     manage: { label: "관리", text: "승인 기억의 추가·고정과 모든 기억의 수정·삭제는 이 화면에서 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 반복 요청 확인 카드는 대화창에서 문구를 고쳐 자동 기억으로 저장하거나 건너뛰거나 다시 묻지 않게 할 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
   },
 };
 
 const en: typeof ko = {
-  sections: { general: "General", database: "Connection and automatic memory", create: "Add a memory", manage: "Manage memories", guide: "How it works" },
-  language: { title: "Language", hint: "Language used on this screen." },
+  sections: { title: "Long-term memory", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory" },
+  pages: { rules: "Rules", memories: "Memories", connection: "Setup & help" },
+  connect: "Open a database in Setup & help to save memories.",
+  paused: "Learning is off. Turn it on above to use these rules.",
+  empty: "No styles saved yet. Start a request with a phrase from Rules to set a response style.",
+  styleHint: "Edit or delete saved styles here. Open conversations may retain the previous wording.",
   status: {
     connection: "Connection", connected: "Connected", failed: "Connection error", unset: "Not configured", error: "Error", dbPath: "Database path",
     mismatch: (configured: string, connected: string) => `The configured path differs from the connected path. Configured: ${configured} · Connected: ${connected}`,
@@ -105,10 +115,10 @@ const en: typeof ko = {
   },
   selections: { applied: "Selection applied", criteria_unset: "Criteria unset" },
   scopes: { host: "Host", project: "Project", workspace: "Workspace" },
-  categories: { preference: "Preference", procedure: "Procedure" },
+  categories: { preference: "Preference", procedure: "Procedure", style: "Style" },
   badges: { startup: "Startup candidate", pinned: "Pinned", created: "Added here", edited: "Edited · not sent at startup", manual: "Edited" },
   buttons: {
-    refresh: "Refresh", approved: "Approved", auto: "Automatic", search: "Search", save: "Save", cancel: "Cancel", confirmDelete: "Confirm delete",
+    refresh: "Refresh", approved: "Approved", auto: "All automatic", style: "Styles", search: "Search", save: "Save", cancel: "Cancel", confirmDelete: "Confirm delete",
     edit: "Edit", remove: "Delete", pin: "Pin", unpin: "Unpin", add: "Add", all: "All",
   },
   manage: { kind: "Kind", scope: "Scope", target: "Target", search: "Search" },
@@ -139,9 +149,9 @@ const en: typeof ko = {
     missing_target: "The selected host, project or workspace could not be found.",
   },
   guide: {
-    kinds: { label: "Kinds", text: "Approved memories were confirmed in a conversation or added on this screen. Automatic memories are saved from clear lasting directives or verified procedures and are controlled by the automatic learning and reuse switches above. An edited automatic memory must be a short single line without sensitive or one-off content. When a short request without a lead-in phrase repeats 3 times within 30 days in the same project or workspace, or the AI summarizes a repeated request, an editable confirmation card appears in the conversation and becomes an automatic memory only when you choose Save. Repetitions are counted by hash without storing the request text." },
+    kinds: { label: "Kinds", text: "Use a single line with a registered phrase to set a preference. Choose the threshold and action for repeated requests under Rules. Repetitions are counted by hash. Questions, one-off requests and sensitive information are excluded from automatic saving." },
     scope: { label: "Scope", text: "Memories are stored for a host, project or workspace, and everyone and every session using the same DB and scope is affected. Do not enter sensitive information such as passwords or tokens; memories added here are not filtered automatically." },
-    startup: { label: "Startup", text: "When a new top-level interactive session starts, the host\'s pinned memories (up to 5) are sent. With no pins, up to 5 recent conversation-approved host memories of up to 800 characters are chosen automatically. Other memories are looked up when needed. Child sessions get no startup memories, proposals or automatic memory tools; only lookup (memory_lookup) is offered." },
+    startup: { label: "New conversations", text: "Reuse sends up to five styles for this project or workspace and host. Approved memories are handled separately. Up to five pinned host memories are sent, or in their absence, up to five recent conversation-approved host memories of 800 characters or fewer. Child sessions receive neither automatically." },
     authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },
     manage: { label: "Managing", text: "Adding and pinning approved memories and editing or deleting any memory happen on this screen, and anyone with access to it can change shared memories. Repeated-request confirmation cards in the conversation let you edit the wording and save it as an automatic memory, skip it or stop being asked. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
   },
@@ -231,7 +241,9 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [status, setStatus] = useState<Status>();
   const [statusError, setStatusError] = useState<string>();
   const [directory, setDirectory] = useState<Directory>({ hosts: [], projects: [], workspaces: [] });
-  const [kind, setKind] = useState<Kind>("approved");
+  const [page, setPage] = useState<Page>("rules");
+  const [adding, setAdding] = useState(false);
+  const [kind, setKind] = useState<Kind>("style");
   const [query, setQuery] = useState("");
   const [applied, setApplied] = useState("");
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>();
@@ -284,7 +296,12 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       workspaces: workspaces.status === "fulfilled" ? workspaces.value : [],
     });
   }, [paseo]);
-  useEffect(() => { void refreshStatus(); void refreshList("approved", "", undefined); void loadDirectory(); }, [refreshStatus, refreshList, loadDirectory]);
+  useEffect(() => { void refreshStatus(); }, [refreshStatus]);
+  useEffect(() => {
+    if (page !== "memories") return;
+    void refreshList(kindRef.current, appliedRef.current, scopeRef.current);
+    void loadDirectory();
+  }, [page, refreshList, loadDirectory]);
 
   function scopeLabel(scope: { kind: string; id: string }) {
     const targets = scope.kind === "host" ? directory.hosts : scope.kind === "project" ? directory.projects : scope.kind === "workspace" ? directory.workspaces : [];
@@ -295,7 +312,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setEditing(undefined);
     setDeleting(undefined);
     void refreshStatus();
-    void refreshList(kindRef.current, appliedRef.current, scopeRef.current);
+    if (page === "memories") void refreshList(kindRef.current, appliedRef.current, scopeRef.current);
   }
   function switchKind(next: Kind) {
     if (next === kind) return;
@@ -372,19 +389,51 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const compact = layout.compact;
   const banner = (value: Notice) => <Banner theme={theme} tone={value.kind === "error" ? "danger" : successOutcomes.has(value.status) ? "success" : "warning"} text={describe(value)} />;
 
-  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: compact ? 12 : 16, gap: compact ? 20 : 24 }}>
-    <Section theme={theme} title={t.sections.general}
-      trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.refresh} onPress={() => { void refreshStatus(); void loadDirectory(); }} />}>
-      <SettingRow key="language" theme={theme} compact={compact} title={t.language.title} description={t.language.hint}
-        control={<Segmented<Language> theme={theme} value={language} options={[{ value: "ko", label: "한국어" }, { value: "en", label: "English" }]} onChange={setLanguage} />} />
-      {status && <StatusDetails key="status" theme={theme} compact={compact} status={status} t={t.status} selections={t.selections} />}
-      {statusError && <SettingRow key="statusError" theme={theme} compact={compact}><Banner theme={theme} tone="danger" text={t.status.loadFailed(statusError)} /></SettingRow>}
-      {!status && !statusError && <SettingRow key="statusLoading" theme={theme} compact={compact} description={t.status.loading} />}
-    </Section>
-    <Section theme={theme} title={t.sections.database}>
-      <DatabaseSettings theme={theme} layout={layout} language={language} initialPath={status?.configuredPath ?? undefined} onChanged={() => reload()} />
-    </Section>
-    <Section theme={theme} title={t.sections.create}>
+  const gap = compact ? 16 : 20;
+  const connection = status?.connected ? t.status.connected : status?.lastError ? t.status.failed : t.status.unset;
+  const tone = status?.connected ? theme.colors.statusSuccess : status?.lastError ? theme.colors.statusDanger : theme.colors.statusWarning;
+  return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} keyboardShouldPersistTaps="handled"
+    contentContainerStyle={{ padding: compact ? 12 : 20, gap, maxWidth: 880, width: "100%", alignSelf: "center" }}>
+    <View style={{ gap: 12 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <Row>
+          <Text accessibilityRole="header" style={{ color, fontWeight: "600", fontSize: font(theme, "lg") }}>{t.sections.title}</Text>
+          {status && <Row>
+            <View style={{ height: 7, width: 7, borderRadius: 4, backgroundColor: tone }} />
+            <Text style={{ color: muted, fontSize: font(theme, "sm") }}>{connection}</Text>
+          </Row>}
+        </Row>
+        <Segmented<Language> theme={theme} value={language} options={[{ value: "ko", label: "한국어" }, { value: "en", label: "English" }]} onChange={setLanguage} />
+      </View>
+      <Segmented<Page> theme={theme} value={page} disabled={busy}
+        options={([ "rules", "memories", "connection" ] as const).map((value) => ({ value, label: t.pages[value] }))}
+        onChange={setPage} />
+      {statusError && <Banner theme={theme} tone="danger" text={t.status.loadFailed(statusError)} />}
+      {!status && !statusError && <Text style={{ color: muted }}>{t.status.loading}</Text>}
+      {status && !status.connected && page !== "connection" && <Banner theme={theme} tone="warning" text={t.connect} />}
+    </View>
+    <View style={{ display: page === "rules" ? "flex" : "none", gap }}>
+      <Section theme={theme} title={t.sections.automatic}>
+        <DatabaseSettings theme={theme} layout={layout} section="automatic" language={language} onChanged={() => void refreshStatus()} />
+      </Section>
+      {status && !status.autoMemory.learn && <Banner theme={theme} tone="warning" text={t.paused} />}
+      <StyleRuleEditor theme={theme} compact={compact} language={language} />
+    </View>
+    {page === "connection" && <>
+      <Section theme={theme} title={t.sections.database}>
+        <DatabaseSettings theme={theme} layout={layout} section="connection" language={language} initialPath={status?.configuredPath ?? undefined} onChanged={reload} />
+      </Section>
+      {status && <Section theme={theme} title={t.sections.general}
+        trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.refresh} onPress={() => void refreshStatus()} />}>
+        <StatusDetails theme={theme} compact={compact} status={status} t={t.status} selections={t.selections} />
+      </Section>}
+    </>}
+    {page === "memories" && status?.connected && <>
+    <Row>
+      <ActionButton theme={theme} size="sm" label={adding ? t.buttons.cancel : t.sections.create} disabled={busy} onPress={() => { setAdding(!adding); setCreateNotice(undefined); }} />
+      <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.refresh} disabled={busy} onPress={() => { reload(); void loadDirectory(); }} />
+    </Row>
+    {adding && <Section theme={theme} title={t.sections.create}>
       <SettingRow key="scope" theme={theme} compact={compact} title={t.createForm.scope}
         control={<Segmented<ScopeKind> theme={theme} value={createScope} disabled={busy} options={scopeKinds.map((scopeKind) => ({ value: scopeKind, label: named(t.scopes, scopeKind) }))}
           onChange={(scopeKind) => { setCreateScope(scopeKind); setCreateTarget(undefined); if (scopeKind !== "host") setCreatePin(false); }} />} />
@@ -401,10 +450,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Row><ActionButton theme={theme} variant="primary" size="md" label={t.buttons.add} disabled={!createReady || busy || !createLength || createLength > 800 || (createScope !== "host" && !createTarget)} onPress={() => void submitCreate()} /></Row>
         {createNotice && banner(createNotice)}
       </SettingRow>
-    </Section>
+    </Section>}
     <Section theme={theme} title={t.sections.manage}>
       <SettingRow key="kind" theme={theme} compact={compact} title={t.manage.kind}
-        control={<Segmented<Kind> theme={theme} value={kind} onChange={switchKind} options={[{ value: "approved", label: t.buttons.approved }, { value: "auto", label: t.buttons.auto }]} />} />
+        control={<Segmented<Kind> theme={theme} value={kind} disabled={busy} onChange={switchKind}
+          options={([ "style", "auto", "approved" ] as const).map((value) => ({ value, label: t.buttons[value] }))} />} />
       <SettingRow key="scope" theme={theme} compact={compact} title={t.manage.scope}
         control={<Segmented<"all" | ScopeKind> theme={theme} value={scopeFilter?.kind ?? "all"}
           options={[{ value: "all", label: t.buttons.all }, ...scopeKinds.map((scopeKind) => ({ value: scopeKind, label: named(t.scopes, scopeKind) }))]}
@@ -414,13 +464,16 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </SettingRow>}
       <SettingRow key="search" theme={theme} compact={compact} title={t.manage.search}>
         <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
-          <Field theme={theme} value={query} onChangeText={setQuery} onSubmitEditing={submitSearch} placeholder={t.searchPlaceholder} style={{ flex: compact ? undefined : 1 }} />
+          <Field theme={theme} value={query} maxLength={200} accessibilityLabel={t.manage.search} onChangeText={setQuery} onSubmitEditing={submitSearch} placeholder={t.searchPlaceholder} style={{ flex: compact ? undefined : 1 }} />
           <ActionButton theme={theme} variant="secondary" size="md" label={t.buttons.search} onPress={submitSearch} />
         </View>
         {notice && banner(notice)}
         {listError && <Banner theme={theme} tone="danger" text={t.listFailed(listError)} />}
         {!result && !listError && <Text style={{ color: muted, fontSize: 13 }}>{t.listLoading}</Text>}
         {result && <Text style={{ color: muted, fontSize: 13 }}>{t.summary(result.total, result.memories.length, result.truncated)}</Text>}
+        {kind === "style" && result && <Text style={{ color: muted, fontSize: font(theme, "sm") }}>
+          {!result.total && !applied && !scopeFilter ? t.empty : t.styleHint}
+        </Text>}
       </SettingRow>
       {result?.memories.map((item) => {
         const key = item.kind === "approved" ? `${result.generation}:approved:${item.id}:${item.sourceHash}` : `${result.generation}:auto:${item.rowid}:${item.sourceHash}`;
@@ -438,10 +491,12 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </Row>
           {draft === undefined
             ? <Text style={{ color, fontSize: 14, lineHeight: 20 }}>{item.text}</Text>
-            : <Field theme={theme} value={draft} onChangeText={(text) => setEditing({ key, text })} editable={!busy} multiline={item.kind === "approved"} />}
+            : <Field theme={theme} value={draft} accessibilityLabel={t.buttons.edit} onChangeText={(text) => setEditing({ key, text })} editable={!busy} multiline={item.kind === "approved"} />}
+          {draft !== undefined && item.kind === "auto" && <Text style={{ color: draft.length > 320 ? theme.colors.statusDanger : muted, fontSize: font(theme, "sm") }}>{draft.length}/320</Text>}
           <Row>
             {draft !== undefined ? <>
-              <ActionButton theme={theme} variant="primary" size="sm" label={t.buttons.save} disabled={busy || !draft.trim()} onPress={() => void change(item, { type: "edit", text: draft })} />
+              <ActionButton theme={theme} variant="primary" size="sm" label={t.buttons.save}
+                disabled={busy || !draft.trim() || draft === item.text || (item.kind === "auto" && draft.length > 320)} onPress={() => void change(item, { type: "edit", text: draft })} />
               <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.cancel} disabled={busy} onPress={() => setEditing(undefined)} />
             </> : deleting === key ? <>
               <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.confirmDelete} disabled={busy} onPress={() => void change(item, { type: "delete" })} />
@@ -456,10 +511,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </SettingRow>;
       })}
     </Section>
-    <Section theme={theme} title={t.sections.guide}>
+    </>}
+    {page === "connection" && <Section theme={theme} title={t.sections.guide}>
       <SettingRow theme={theme} compact={compact}>
         <KeyValueList theme={theme} compact={compact} items={guideKeys.map((key) => ({ key, label: t.guide[key].label, value: t.guide[key].text }))} />
       </SettingRow>
-    </Section>
+    </Section>}
   </ScrollView>;
 }

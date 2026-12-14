@@ -3,10 +3,13 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { autoSettingsSchema } from "../shared/contracts.ts";
+import { autoSettingsSchema, styleRulesSchema } from "../shared/contracts.ts";
 
 const absolutePath = z.string().refine(isAbsolute, "An absolute path is required.");
-const configSchema = z.object({ databasePath: absolutePath.optional(), weeklyProjectRoot: absolutePath.optional(), autoMemory: autoSettingsSchema.optional() }).strict();
+const configSchema = z.object({
+  databasePath: absolutePath.optional(), weeklyProjectRoot: absolutePath.optional(),
+  autoMemory: autoSettingsSchema.optional(), styleRules: styleRulesSchema.optional(),
+}).strict();
 type RuntimeConfig = z.infer<typeof configSchema>;
 
 export function runtimeConfigPath() {

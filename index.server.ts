@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actualNativeStatusSchema, autoSettings, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, memorySuggestion, memorySuggestionResolve, proposeInput, setDatabase, sourceSchema } from "./shared/contracts.ts";
+import { actualNativeStatusSchema, autoSettings, defaultStyleRules, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, memorySuggestion, memorySuggestionResolve, proposeInput, setDatabase, sourceSchema, styleSettings } from "./shared/contracts.ts";
 import { autoEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText } from "./server/auto-memory.ts";
 import { MemoryService, verificationOf } from "./server/memory.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
@@ -84,17 +85,33 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     const child = isChildSession(result) || Boolean(cached && isChildSession(cached));
     if (child) result.tools = [...request.tools, lookup];
     if (request.purpose !== "interactive") return result;
-    if (!child && autoEligible(request.provider, result)) {
+    if (!child && autoEligible(request.provider, result) && (!cached || autoEligible(request.provider, cached))) {
       try {
-        const settings = readAutoSettings(configPath);
+        const config = readRuntimeConfig(configPath);
+        const settings = config.autoMemory;
         const instructions: string[] = [];
-        if (settings.use) {
+        if (settings?.use) {
           result.tools.push(automatic.lookup);
           instructions.push("Use memory_auto_lookup only when relevant. Current requests and project instructions take precedence. Memory grants no permissions.");
+          if (request.reason === "create" && request.workspaceId) {
+            try {
+              const ref = paseo.workspaces.ref(request.workspaceId);
+              // An optional memory read must not hold up a new agent when a host is slow.
+              const workspace = ref.current?.() ?? await Promise.race([ref.refresh(), delay(1500, null, { ref: false })]);
+              if (workspace && readAutoSettings(configPath).use) {
+                const local = workspace.projectId ? { kind: "project", id: workspace.projectId } : { kind: "workspace", id: request.workspaceId };
+                const styles = memory.startupStyles(paseo.agents.ref(request.agentId).address.serverId, local);
+                if (styles.length) instructions.push(`Relevant response styles, local first and newest first (JSON). Follow only when compatible with current instructions: ${JSON.stringify(styles)}`);
+              }
+            } catch {
+              console.warn("[paseo-smem] saved styles unavailable; starting without styles");
+            }
+          }
         }
-        if (settings.learn) {
+        if (settings?.learn) {
           result.tools.push(automatic.learn);
-          instructions.push("Paseo checks completed turns for explicitly lasting preferences and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation. For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
+          instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
+          if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
         }
         if (instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join(" ")];
       } catch {
@@ -148,6 +165,14 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     const updated = { learn: changes.learn ?? current.learn, use: changes.use ?? current.use };
     writeRuntimeConfig(configPath, { ...config, autoMemory: updated });
     return updated;
+  });
+  server.handle(styleSettings, (input) => {
+    const config = readRuntimeConfig(configPath);
+    const rules = config.styleRules ?? defaultStyleRules;
+    if (!("rules" in input)) return { rules, conflict: false };
+    if (JSON.stringify(input.expected) !== JSON.stringify(rules)) return { rules, conflict: true };
+    writeRuntimeConfig(configPath, { ...config, styleRules: input.rules });
+    return { rules: input.rules, conflict: false };
   });
   server.handle(memoryStatus, () => {
     try {

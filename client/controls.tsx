@@ -3,6 +3,10 @@ import { Children, isValidElement, useEffect, useState, type ReactNode } from "r
 import { AccessibilityInfo, Platform, Pressable, Text, TextInput, View, type TextInputProps } from "react-native";
 
 type Theme = PluginHostProps["theme"];
+export function font(theme: Theme, size: "sm" | "base" | "lg" = "base") {
+  const sizes = (theme as Theme & { fontSize?: Partial<Record<typeof size, number>> }).fontSize;
+  return sizes?.[size] ?? { sm: 13, base: 14, lg: 18 }[size];
+}
 
 export const radius = { card: 12, control: 8, segment: 6, badge: 6, track: 12, knob: 9 } as const;
 
@@ -21,7 +25,7 @@ export function Section({ theme, title, trailing, children }: { theme: Theme; ti
     {(title !== undefined || trailing !== undefined) && <View style={{
       flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 2, marginBottom: 8,
     }}>
-      {title !== undefined && <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500", flexShrink: 1 }}>{title}</Text>}
+      {title !== undefined && <Text style={{ color: colors.foregroundMuted, fontSize: font(theme, "sm"), fontWeight: "600", flexShrink: 1 }}>{title}</Text>}
       {trailing !== undefined && <View style={{ flexShrink: 0 }}>{trailing}</View>}
     </View>}
     <View style={{ backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, borderRadius: radius.card, overflow: "hidden" }}>
@@ -40,10 +44,10 @@ export function SettingRow({ theme, compact, title, description, control, stack 
       flexDirection: stacked ? "column" : "row", alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: stacked ? 10 : 16,
     }}>
       {(title || description) && <View style={{ flex: stacked ? undefined : 1, minWidth: 0, gap: 2 }}>
-        {title && <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "500" }}>{title}</Text>}
-        {description && <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>{description}</Text>}
+        {title && <Text style={{ color: colors.foreground, fontSize: font(theme), fontWeight: "600" }}>{title}</Text>}
+        {description && <Text style={{ color: colors.foregroundMuted, fontSize: font(theme, "sm"), lineHeight: font(theme, "sm") + 6 }}>{description}</Text>}
       </View>}
-      {control !== undefined && <View style={{ flexShrink: 0 }}>{control}</View>}
+      {control !== undefined && <View style={{ flexShrink: stack ? 1 : 0, maxWidth: "100%" }}>{control}</View>}
     </View>}
     {children !== undefined && <View style={{ gap: 8 }}>{children}</View>}
   </View>;
@@ -87,11 +91,11 @@ export function Segmented<V extends string>({ theme, value, options, onChange, d
       const selected = option.value === value;
       return <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ disabled: Boolean(disabled), selected }} disabled={disabled} onPress={() => onChange(option.value)}
         style={({ pressed }) => ({
-          borderRadius: radius.segment, minHeight: 26, paddingHorizontal: 10, paddingVertical: 4, justifyContent: "center", alignItems: "center",
+          borderRadius: radius.segment, minHeight: 32, paddingHorizontal: 9, paddingVertical: 5, justifyContent: "center", alignItems: "center",
           borderWidth: 1, borderColor: selected ? colors.border : colors.surface2, backgroundColor: selected ? colors.surface0 : undefined,
           opacity: pressOpacity(pressed, disabled),
         })}>
-        <Text style={{ color: selected ? colors.foreground : colors.foregroundMuted, fontSize: 13, fontWeight: selected ? "500" : undefined }}>{option.label}</Text>
+        <Text style={{ color: selected ? colors.foreground : colors.foregroundMuted, fontSize: font(theme, "sm"), fontWeight: selected ? "600" : undefined }}>{option.label}</Text>
       </Pressable>;
     })}
   </View>;
@@ -117,7 +121,7 @@ export function ActionButton({ theme, label, onPress, variant = "secondary", siz
       minHeight: small ? 28 : 34, paddingHorizontal: small ? 10 : 14, paddingVertical: small ? 4 : 6,
       justifyContent: "center", alignItems: "center", maxWidth: "100%", flexShrink: 1, opacity: pressOpacity(pressed, disabled),
     })}>
-    <Text style={{ color: look.color, fontSize: 13, fontWeight: "500" }}>{label}</Text>
+    <Text style={{ color: look.color, fontSize: font(theme, "sm"), fontWeight: "500" }}>{label}</Text>
   </Pressable>;
 }
 
@@ -138,7 +142,7 @@ export function Field({ theme, multiline, style, ...rest }: TextInputProps & { t
   return <TextInput {...rest} multiline={multiline} placeholderTextColor={colors.foregroundMuted}
     style={[{
       borderRadius: radius.control, minHeight: multiline ? 72 : 34, paddingHorizontal: 12, paddingVertical: multiline ? 10 : 7,
-      borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground,
+      borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: font(theme),
     }, style]} />;
 }
 
