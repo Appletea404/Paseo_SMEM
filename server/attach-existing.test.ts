@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { attachAgent, parentAgentLabel, parentServerLabel, preferences, preferencesChanged } from "../shared/agents.ts";
 import { attachExistingAgent, labelArguments, registerAgents } from "./attach-existing.ts";
 import { autoEligible, isChildSession } from "./auto-memory.ts";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 const input = { parentId: "parent", childId: "child" };
 function agent(id: string) {

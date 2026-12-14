@@ -1,12 +1,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
-import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
+import { execCommand, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
   attachAgent, hasParent, parentAgentLabel, parentServerLabel, preferences, preferencesChanged, type AttachResult,
 } from "../shared/agents.ts";
 
+type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoAgent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
 type Input = RpcInput<typeof attachAgent>;
 type Agent = PaseoAgent & { parentAgentId?: string | null };
 type WriteLabels = (childId: string, parentId: string, serverId: string) => Promise<void>;

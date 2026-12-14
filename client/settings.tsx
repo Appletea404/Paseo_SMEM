@@ -1,5 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
-import { usePaseo, useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc, useSettings, type PluginPaseoApi, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
@@ -11,6 +10,7 @@ import { StyleComparison } from "./style-comparison.tsx";
 import { AgentSettings, SettingsFeedback } from "./agent-settings.tsx";
 import { preferences } from "../shared/agents.ts";
 
+type PaseoApi = PluginPaseoApi;
 type Theme = PluginSurfaceProps["theme"];
 type Status = z.output<typeof memoryStatus.output>;
 type SearchResult = z.output<typeof memorySearch.output>;
