@@ -95,11 +95,185 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     const result = await tool.execute(tool.input.parse(input), session.environment as unknown as Parameters<AgentToolDefinition["execute"]>[1]);
     return result.structuredContent;
   }
-  return { ...service, ...session, open, configPath, databasePath, complete, rules, list,
+  return { ...service, ...session, open, configPath, databasePath, complete, rules, list, call,
     learn: async (text = preference, kind = "preference") => (await call("memory_auto_learn", { text, kind }) as { status: string }).status,
     lookup: async (query = "failing test") => (await call("memory_auto_lookup", { query }) as { memories: { text: string; scope: string }[] }).memories,
   };
 }
+
+const ending = "말끝에 일지도? 란 어미를 붙여봐";
+const directiveWithEnding = `앞으로는 ${ending}`;
+
+test("a literal question mark in an ending is stored automatically, searchable and reused once", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "original");
+  assert.deepEqual(f.list().memories.map((row: { text: string }) => row.text), [ending]);
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: ending }]);
+  const startup = async () => (await f.open()).appendSystemPrompt.join("\n");
+  assert.ok((await startup()).includes(ending));
+  f.agent.activeTurn = { turnId: "search" };
+  f.setUser("저장됐는지 확인해 주세요");
+  assert.deepEqual((await f.lookup("일지도?")).map((row) => ({ ...row })), [{ text: ending, scope: "project", kind: "style" }]);
+  f.workspace.projectId = "unrelated";
+  assert.deepEqual(await f.lookup("일지도"), []);
+  assert.ok(!(await startup()).includes(ending));
+});
+
+test("Antigravity reuses a custom-trigger ending after reopening the database only in the original workspace", async (t) => {
+  const f = await fixture(t);
+  f.agent.provider = f.request.provider = "antigravity";
+  f.workspace.projectId = null;
+  f.rules({ triggers: ["앞으론"], repeatMode: "off" });
+  await f.complete(directiveWithEnding, "disabled-trigger");
+  assert.equal(f.list("auto").total, 0);
+  await f.complete(`앞으론 ${ending}`, "custom-trigger");
+  assert.equal(f.list().total, 1);
+  const reopened = harness(f.configPath);
+  const next = interaction("antigravity");
+  next.workspace.projectId = null;
+  const open = () => reopened.hooks["agent.open.before"]!({ request: next.request }, next.environment);
+  try {
+    const session = await open();
+    assert.ok(session.appendSystemPrompt.join("\n").includes(ending));
+    const lookup = session.tools.find((tool: { name: string }) => tool.name === "memory_auto_lookup");
+    const matches = async () => (await lookup.execute({ query: "일지도?" }, next.environment)).structuredContent.memories;
+    assert.equal((await matches())[0].scope, "workspace");
+    next.agent.workspaceId = next.handle.workspaceId = next.request.workspaceId = "other";
+    assert.deepEqual(await matches(), []);
+    assert.ok(!(await open()).appendSystemPrompt.join("\n").includes(ending));
+  } finally { await reopened.cleanup?.(); }
+});
+
+test("the auto tool accepts the exact full user request or its body, never a rewritten literal", async (t) => {
+  const f = await fixture(t);
+  f.setUser(directiveWithEnding);
+  assert.equal(await f.learn(ending.replace("일지도?", "입니다!")), "skipped");
+  assert.equal(await f.learn(directiveWithEnding), "saved");
+  assert.equal(await f.learn(ending), "duplicate");
+  await f.complete(directiveWithEnding, "turn-a");
+  assert.equal(f.list().total, 1);
+  assert.equal(f.notices.length, 1);
+});
+
+function retryEntries(f: Awaited<ReturnType<typeof fixture>>) {
+  const message = (text: string, seq: number, turn: string) =>
+    f.entry({ type: "user_message", text, clientMessageId: `client-${turn}` }, seq, turn);
+  const original = message(directiveWithEnding, 1, "original");
+  const check = message("방금은 SMEM 기억 테스트입니다. 적용 여부를 확인해 주세요.", 2, "check");
+  const lookup = f.entry({ type: "tool_call", name: "paseo.memory_auto_lookup", callId: "lookup",
+    status: "completed", error: null, detail: { type: "plain_text" } }, 3, "check");
+  const offer = f.entry({ type: "assistant_message", text: "memory_auto_learn 도구로 저장을 테스트해 볼까요?" }, 4, "check");
+  const yes = message("어 해봐", 5, "turn-a");
+  return { message, original, check, lookup, offer, yes };
+}
+
+test("a confirmed retry after a memory check recovers one missing style and preserves the original evidence", async (t) => {
+  const f = await fixture(t);
+  f.agent.provider = f.request.provider = "antigravity";
+  const { original, check, lookup, offer, yes } = retryEntries(f);
+  f.page.entries = [original, check, lookup, offer, yes];
+  assert.equal(await f.learn(directiveWithEnding), "saved");
+  assert.equal(await f.learn(ending), "duplicate");
+  const approved = await f.call("memory_lookup", { scopes: ["host", "workspace", "project"] }) as { collection: string; total: number };
+  assert.equal(approved.collection, "approved");
+  assert.equal(approved.total, 0);
+  const found = await f.call("memory_auto_lookup", { query: "일지도" }) as { collection: string; memories: { text: string }[] };
+  assert.equal(found.collection, "automatic");
+  assert.deepEqual(found.memories.map((item) => item.text), [ending]);
+  assert.equal(f.notices.length, 1);
+  const db = new DatabaseSync(f.databasePath, { readOnly: true });
+  try {
+    const refs = JSON.parse(String(db.prepare("SELECT source FROM auto_memories").get()?.source)).refs;
+    assert.deepEqual(refs.map((ref: { turnId: string }) => ref.turnId), ["original", "turn-a"]);
+    assert.doesNotMatch(JSON.stringify(refs), /일지도|어 해봐/);
+  } finally { db.close(); }
+});
+
+test("the original style can be checked and offered for retry during the same turn", async (t) => {
+  const f = await fixture(t);
+  const { original, lookup, yes } = retryEntries(f);
+  const offer = f.entry({ type: "assistant_message", text: "이 말투를 장기기억에 저장해 드릴까요?" }, 4, "original");
+  f.page.entries = [original, { ...lookup, turnId: "original" }, offer, yes];
+  assert.equal(await f.learn(ending), "saved");
+  assert.equal(await f.learn(directiveWithEnding), "duplicate");
+  assert.equal(f.notices.length, 1);
+});
+
+test("a retry cannot use an ungrounded, canceled, unrelated, synthetic or stale request", async (t) => {
+  const f = await fixture(t);
+  const { message, original, check, lookup, offer, yes } = retryEntries(f);
+  const other = f.entry({ type: "assistant_message", text: "기억을 조회했습니다. 파일을 수정할까요?" }, 4, "check");
+  const synthetic = f.entry({ type: "tool_call", name: "heartbeat", callId: "synthetic",
+    status: "completed", error: null, detail: { type: "plain_text" } }, 0, "original");
+  for (const entries of [
+    [yes], [original, yes], [check, lookup, offer, yes], [original, check, lookup, yes],
+    [original, check, offer, yes], [original, check, lookup, other, yes],
+    [original, check, lookup, offer, message("아니요", 5, "turn-a")],
+    [original, check, lookup, offer, message("어 해봐?", 5, "turn-a")],
+    [original, message("기억을 저장하지 마. 확인만 해줘", 2, "check"), lookup, offer, yes],
+    [original, message("코드 바꿔주세요", 2, "check"), lookup, offer, yes],
+    [original, message("다른 요청입니다", 2, "other"), check, lookup, offer, yes],
+    [synthetic, original, check, lookup, offer, yes],
+    [{ ...original, provider: "claude" }, check, lookup, offer, yes],
+    [message(ending, 1, "original"), check, lookup, offer, yes],
+    [message(`앞으로 모든 프로젝트에서 ${ending}`, 1, "original"), check, lookup, offer, yes],
+  ]) {
+    f.page.entries = entries;
+    assert.equal(await f.learn(ending), "skipped");
+  }
+  f.page.entries = [original, check, lookup, offer, yes];
+  assert.equal(await f.learn("말끝에 다른말? 란 어미를 붙여봐"), "skipped");
+  f.rules({ triggers: ["항상"] });
+  assert.equal(await f.learn(ending), "skipped");
+  assert.equal(f.list("auto").total, 0);
+  assert.equal(f.notices.length, 0);
+});
+
+test("skipped results give a reason without echoing the input", async (t) => {
+  const f = await fixture(t);
+  const learn = (text: string) => f.call("memory_auto_learn", { kind: "preference", text });
+  f.setUser("어 해봐");
+  assert.deepEqual(await learn(ending), { status: "skipped", reason: "no_matching_directive" });
+  f.setUser("앞으로 말끝에 붙일까요?");
+  assert.deepEqual(await learn(ending), { status: "skipped", reason: "filtered_directive" });
+  f.setUser("앞으로 비밀번호를 적어줘");
+  assert.deepEqual(await learn(ending), { status: "skipped", reason: "filtered_request" });
+  f.setUser(directiveWithEnding);
+  assert.deepEqual(await learn("다른 말투"), { status: "skipped", reason: "text_mismatch" });
+  f.page.staleCursor = true;
+  assert.deepEqual(await learn(ending), { status: "skipped", reason: "unverified_turn" });
+  f.handlers["memory.auto-settings"]!({ learn: false });
+  assert.deepEqual(await learn(ending), { status: "skipped", reason: "learning_disabled" });
+});
+
+test("ending literals are distinct, but quoting or changing the request wording does not create a second style", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "1");
+  await f.complete("앞으로도 말끝에 ‘일지도？’라는 어미를 붙여 주세요.", "2");
+  await f.complete("앞으로 말끝에 \"일지도?\"를 붙여줘", "3");
+  await f.complete("다음부터 말끝에 ‘일지도?’라고 붙여 줘", "quoted");
+  await f.complete("앞으로 말끝에 일지도! 란 어미를 붙여줘", "4");
+  assert.equal(f.list().total, 2);
+  assert.equal(f.notices.length, 2);
+});
+
+test("literal endings participate in repeated-style settings without admitting ordinary questions", async (t) => {
+  const f = await fixture(t);
+  f.rules({ threshold: 2 });
+  await f.complete(ending, "1");
+  assert.equal(f.list().total, 0);
+  await f.complete("말끝에 ‘일지도?’를 붙여 줘", "2");
+  assert.equal(f.list().total, 1);
+  for (const [i, text] of [
+    "앞으로 말끝에 일지도? 란 어미를 붙여볼까요?", "앞으로 말끝에 일지도? 란 어미를 붙여봐?",
+    "앞으로 말끝에 뭐를 붙일까요？", "앞으로 말끝에 일지도? 아니면 다른 어미를 붙여봐",
+    "앞으로는 말끝에 '일지도?'라는 어미를 붙여봐 라는 말의 의미를 설명해줘",
+    "앞으로는 말끝에 '일지도?'를 붙이지 마", "앞으로는 이번만 말끝에 아마? 를 붙여줘",
+    "앞으로는 말끝에 ‘비밀번호?’를 붙여줘", "앞으로는 말끝에 ‘일지도?’를 붙여줘\n다른 지시",
+  ].entries()) await f.complete(text, `negative-${i}`);
+  assert.equal(f.list("auto").total, 1);
+  assert.equal(f.notices.length, 1);
+});
 
 test("short Korean cues store just the instruction once and reuse it in the same project", async (t) => {
   const f = await fixture(t);

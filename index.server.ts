@@ -74,12 +74,13 @@ export function contributeMemory(server: PluginServerContext, configPath: string
   });
   const lookup = defineAgentTool({
     name: "memory_lookup",
-    description: "Look up confirmed memories for explicitly specified relevant scopes: project, host, or the exact current workspace. Optional query matches entries containing every whitespace-separated word. Returns the newest entries up to limit (default 20, maximum 50) with total and truncated; verification names the stored evidence type. Current user instructions take precedence.",
+    description: "Search approved memories only in the requested project, host, or current workspace. The total excludes automatic memories and styles. Check those with memory_auto_lookup when available. The optional query matches every word. Returns newest entries first (default 20, maximum 50), total, truncated and verification type. Current user instructions take precedence.",
     input: lookupInput,
     async execute(input, { agent, paseo }) {
       const { context } = await session(paseo, agent.id);
       const found = memory.lookup(input.scopes.map((kind) => scopeId(context, kind)), { query: input.query, limit: input.limit });
-      return { structuredContent: lookupOutput.parse({ ...found, memories: found.memories.map(({ source, ...entry }) => ({ ...entry, verification: verificationOf(source) })) }) };
+      const approved = lookupOutput.parse({ ...found, memories: found.memories.map(({ source, ...entry }) => ({ ...entry, verification: verificationOf(source) })) });
+      return { structuredContent: { collection: "approved", ...approved } };
     },
   });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {

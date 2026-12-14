@@ -92,11 +92,49 @@ function directive(raw: string, rules: StyleRules) {
   if (!trigger && !host && !local && !repeat) return;
   const scope = host ? "host" : trigger || local ? "local" : "repeat";
   const text = remaining.slice((host ?? local ?? repeat)?.[0].length ?? 0).trim();
-  if (!text || text.length > 240 || !safeText(text) || /[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text)) return;
+  if (!text || text.length > 240 || !safeText(text)) return;
   if (trigger && /^(?:\d+\s*(?:년|개월|주|일|시간|분)|며칠|얼마나|언제|어떻게|무엇|뭘|할\s*일|해야\s*할\s*일|예정된|남은\s*일정)/.test(text)) return;
   const style = styleKey(text);
-  if (text.length < 8 && !style) return;
+  if (!style && (text.length < 8 || /[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text))) return;
   return { scope, text, style };
+}
+
+function offeredStyleRetry(recent: Entry[]) {
+  const offer = recent.filter((entry) => entry.item.type === "assistant_message").at(-1)?.item;
+  if (offer?.type !== "assistant_message") return false;
+  // "I checked memory. Should I edit the file?" is not an offer to save.
+  const question = offer.text.trim().split(/[.!。！\r\n]/u).at(-1)?.trim();
+  if (!question || question.length > 240 || /[?？].+|하지 *말|하지 *않|삭제|취소/.test(question)) return false;
+  if (/memory_auto_learn/i.test(question)) return /(?:저장|기억|호출|테스트|시도)(?:을|를)? *(?:할|해 *(?:볼|드릴)) *까요[?？]?$/u.test(question);
+  return /(?:장기 *기억|메모리|스타일|말투|어미)/.test(question) && /(?:저장|기억)(?:할|해 *(?:볼|드릴)) *까요[?？]?$/u.test(question);
+}
+
+// A short answer can confirm a retry, but only a real user directive supplies the text.
+// Allow at most one intervening turn, specifically a check of the memory store.
+function retryStyle(entries: Entry[], user: UserEntry, rules: StyleRules) {
+  const reply = user.item.text.trim();
+  if (reply.length > 40 || !/^(?:(?:어|응|네|그래|좋아)[, ]*)?(?:저장|기억|시도)? *해 *(?:봐요?|보세요|줘요?|주세요)[.!~]*$/u.test(reply)) return;
+  const previous = entries.filter((entry) => entry.item.type === "user_message" && entry.seqEnd < user.seqStart).slice(-2);
+  const last = previous.at(-1);
+  if (!last || !isUser(last)) return;
+  const recent = entries.filter((entry) => entry.turnId === last.turnId && entry.seqStart > last.seqEnd && entry.seqEnd < user.seqStart);
+  if (!offeredStyleRetry(recent)) return;
+  const checked = !matchedTrigger(last.item.text.trim(), rules.triggers) &&
+    recent.some(({ item }) => item.type === "tool_call" && item.status === "completed" && !item.error &&
+    /^(?:paseo\.|mcp__paseo__)?memory_(?:auto_)?lookup$/.test(item.name));
+  const source = checked ? previous.at(-2) : last;
+  if (!source || !isUser(source)) return;
+  if (checked && (!safeText(last.item.text) || !/(?:smem|memory|기억|저장)/i.test(last.item.text) ||
+    !/(?:확인|조회|검색|테스트)/.test(last.item.text) || /삭제|취소|지워|잊어|보류/.test(last.item.text))) return;
+  const chain = checked ? [source, last, user] : [source, user];
+  const turns = new Set(chain.map((item) => item.turnId));
+  if (turns.size !== chain.length ||
+    new Set(chain.map((item) => item.item.clientMessageId)).size !== chain.length ||
+    chain.some((item) => item.provider !== user.provider) ||
+    entries.some((entry) => entry.turnId && turns.has(entry.turnId) && (isSynthetic(entry) || entry.provider !== user.provider))) return;
+  const candidate = directive(source.item.text, rules);
+  if (!candidate?.style || candidate.scope !== "local" || !matchedTrigger(source.item.text.trim(), rules.triggers)) return;
+  return { candidate, source };
 }
 
 export function repeatKey(text: string) {
@@ -110,7 +148,8 @@ export function repeatHash(hostId: string, text: string) {
 
 function suggestible(raw: string) {
   const text = raw.trim();
-  return safeText(text) && text.length <= 240 && (Boolean(styleKey(text)) || (text.length >= 8 && text.split(/\s+/).length >= 2)) && !/[?？]/.test(text) &&
+  return safeText(text) && text.length <= 240 &&
+    (Boolean(styleKey(text)) || (text.length >= 8 && text.split(/\s+/).length >= 2 && !/[?？]/.test(text))) &&
     !/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text) &&
     !/^(?:git|npm|pnpm|yarn|npx|node|python|python3|pytest|cargo|cmake|docker|kubectl|ssh|scp|curl|wget|powershell|pwsh|bash)\b/i.test(text) &&
     !/^(?:go\s+(?:test|build|run|vet|fmt|mod)|make\s+(?:test|build|clean|all|install|-))/i.test(text);
@@ -152,22 +191,27 @@ function verification(turn: Entry[], user: UserEntry, text: string, cwd: string)
 
 export function autoTools(memory: MemoryService, configPath: string, now: () => number = Date.now) {
   type CandidateInput = { kind: "preference" | "procedure"; text: string; suggest?: true };
+  const skipped = (reason: string) => ({ status: "skipped" as const, reason });
   async function publishSuggestion(paseo: Paseo, agentId: string, id: string, dbPath: string | undefined) {
     try {
       const { kind, version } = memorySuggestionItem;
       await paseo.agents.ref(agentId).timeline.append({ type: "plugin", id: `${kind}:${id}`, kind, version, data: { suggestionId: id } });
-      return "suggested";
+      return { status: "suggested" };
     } catch {
       memory.expireUnpublishedSuggestion(dbPath, id, now());
       console.warn("[paseo-smem] memory suggestion card unavailable");
-      return "skipped";
+      return skipped("suggestion_unavailable");
     }
   }
   async function learnFromInteraction(agent: SessionMetadata & { id: string; provider: string }, paseo: Paseo, signal: AbortSignal, input?: CandidateInput, completedTurnId?: string) {
-    if (signal.aborted || !autoEligible(agent.provider, agent) || !readAutoSettings(configPath).learn) return "skipped";
+    if (signal.aborted) return skipped("canceled");
+    if (!autoEligible(agent.provider, agent)) return skipped("ineligible_session");
+    if (!readAutoSettings(configPath).learn) return skipped("learning_disabled");
     const active = await currentInteraction(paseo, agent.id, agent.provider, completedTurnId);
     const config = readRuntimeConfig(configPath);
-    if (!active || signal.aborted || !config.autoMemory?.learn) return "skipped";
+    if (signal.aborted) return skipped("canceled");
+    if (!active) return skipped("unverified_turn");
+    if (!config.autoMemory?.learn) return skipped("learning_disabled");
     const rules = config.styleRules ?? defaultStyleRules;
     const { context, local, snapshot, page, user, turn } = active;
     const suggestion = (text: string) => ({ hostId: context.serverId, local, hash: repeatHash(context.serverId, text), text, normalizedText: normalized(text), agentId: agent.id, turnId: user.turnId, now: now() });
@@ -179,72 +223,82 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
         console.warn("[paseo-smem] automatic memory saved; chat notice unavailable");
       }
     }
-    const candidate = directive(user.item.text, rules);
+    const direct = directive(user.item.text, rules);
+    const retry = !direct && input?.kind === "preference" && !input.suggest
+      ? retryStyle(page.entries, user, rules) : undefined;
+    const candidate = direct ?? retry?.candidate;
     if (input?.suggest) {
-      if (input.kind !== "preference" || rules.repeatMode === "off" || candidate) return "skipped";
+      if (input.kind !== "preference" || rules.repeatMode === "off" || candidate) return skipped("suggestion_not_applicable");
       const candidateText = input.text.trim();
-      if (!suggestible(candidateText) || styleKey(user.item.text)) return "skipped";
+      if (!suggestible(candidateText) || styleKey(user.item.text)) return skipped("suggestion_filtered");
       const hasEarlierUserTurn = page.entries.some((entry) => isUser(entry) && entry.provider === user.provider &&
         entry.seqEnd < user.seqStart && entry.turnId !== user.turnId && entry.item.clientMessageId !== user.item.clientMessageId &&
         !page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other)));
-      if (!hasEarlierUserTurn) return "skipped";
+      if (!hasEarlierUserTurn) return skipped("no_earlier_request");
       const result = memory.createAgentSuggestion(suggestion(candidateText));
-      if (result.status !== "suggested") return result.status === "unavailable" ? "skipped" : result.status;
+      if (result.status !== "suggested") return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
     if (!candidate || (candidate.scope === "repeat" && candidate.style)) {
-      if (!completedTurnId || input || rules.repeatMode === "off") return "skipped";
+      if (!completedTurnId || input) {
+        if (!safeText(user.item.text)) return skipped("filtered_request");
+        if (matchedTrigger(user.item.text.trim(), rules.triggers)) return skipped("filtered_directive");
+        return skipped("no_matching_directive");
+      }
+      if (rules.repeatMode === "off") return skipped("repeat_disabled");
       const raw = candidate?.text ?? user.item.text.trim();
-      if (!suggestible(raw) || matchedTrigger(raw, rules.triggers)) return "skipped";
+      if (!suggestible(raw) || matchedTrigger(raw, rules.triggers)) return skipped("not_repeatable");
       const result = memory.recordRepeat(suggestion(raw), rules.threshold, rules.repeatMode === "auto" && Boolean(styleKey(raw)));
       if (result.status === "saved") await notice(raw);
-      if (result.status !== "suggested") return result.status === "unavailable" ? "skipped" : result.status;
+      if (result.status !== "suggested") return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
-    if (input && candidate.text !== input.text) return "skipped";
+    const original = retry?.source ?? user;
+    if (input && candidate.text !== input.text && original.item.text.trim() !== input.text) return skipped("text_mismatch");
     const mentionsCommand = /`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(candidate.text);
     const kind = input?.kind ?? (mentionsCommand ? "procedure" : "preference");
-    const refs = [sourceRef(user, user.item.text)];
+    const refs = [sourceRef(original, original.item.text)];
+    if (retry) refs.push(sourceRef(user, user.item.text));
     if (candidate.scope === "repeat") {
-      if (kind !== "preference" || rules.repeatMode === "off") return "skipped";
+      if (kind !== "preference" || rules.repeatMode === "off") return skipped("repeat_not_applicable");
       const earlier = page.entries.filter((entry) => isUser(entry) && entry.provider === user.provider &&
         entry.seqEnd < user.seqStart && entry.turnId !== user.turnId && entry.item.clientMessageId !== user.item.clientMessageId &&
         entry.item.text !== user.item.text && !page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other)) &&
         normalized(directive(entry.item.text, rules)?.text ?? "") === normalized(candidate.text)).at(-1);
-      if (!earlier || !isUser(earlier)) return "skipped";
+      if (!earlier || !isUser(earlier)) return skipped("no_earlier_request");
       refs.push(sourceRef(earlier, earlier.item.text));
     }
     if (kind === "procedure") {
       const verified = verification(turn, user, candidate.text, snapshot.cwd);
-      if (!verified) return "skipped";
+      if (!verified) return skipped("unverified_procedure");
       refs.push(verified);
-    } else if (mentionsCommand) return "skipped";
+    } else if (mentionsCommand) return skipped("procedure_required");
     const scope = candidate.scope === "host" ? { kind: "host", id: context.serverId } : local;
     const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
     const status = memory.saveAuto(context.serverId, scope, candidate.style ? "style" : kind, candidate.text, normalized(candidate.text), source);
     if (status === "saved") await notice(candidate.text);
-    return status;
+    return { status };
   }
   const learn = defineAgentTool({
     name: "memory_auto_learn",
-    description: "Submit one useful durable directive only. Copy its exact single-line text after 'For future work,', 'For all projects,', '앞으로', or a repeated 'I prefer' / 'My preference is'. Select procedure only for a reusable instruction with one backticked test command and successful test results in this turn. Skip transient, obvious, speculative, or sensitive content. A skipped result requires no follow-up. Set suggest: true with kind: preference only to propose one concise sentence for a request the user repeated across turns in different wording; this shows an editable confirmation card and never saves directly.",
+    description: "Automatic learning runs on completed turns. Submit the exact current user directive with or without its trigger (e.g. 앞으로는). Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Check status and reason. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
     input: autoLearnInput,
-    async execute(input, { agent, paseo, signal }) { return { structuredContent: { status: await learnFromInteraction(agent, paseo, signal, input) } }; },
+    async execute(input, { agent, paseo, signal }) { return { structuredContent: await learnFromInteraction(agent, paseo, signal, input) }; },
   });
   const lookup = defineAgentTool({
     name: "memory_auto_lookup",
     description: "When relevant to the current task, search learned memories in the current project or exact workspace and explicitly common host memories. Use a short keyword or phrase. Current requests and project instructions take precedence. Memories confer no permissions.",
     input: autoLookupInput,
     async execute(input, { agent, paseo, signal }) {
-      const empty = { structuredContent: { memories: [] } };
+      const empty = { structuredContent: { collection: "automatic", memories: [] } };
       if (signal.aborted || !autoEligible(agent.provider, agent) || !readAutoSettings(configPath).use) return empty;
       const active = await currentInteraction(paseo, agent.id, agent.provider);
       const query = normalized(input.query);
       if (!active || signal.aborted || !readAutoSettings(configPath).use || query.length < 2 || !safeText(query)) return empty;
-      return { structuredContent: { memories: memory.lookupAuto(active.context.serverId, active.local, query) } };
+      return { structuredContent: { collection: "automatic", memories: memory.lookupAuto(active.context.serverId, active.local, query) } };
     },
   });
-  const learnAfterTurn = (agent: Parameters<typeof learnFromInteraction>[0], paseo: Paseo, signal: AbortSignal, turnId: string) =>
-    learnFromInteraction(agent, paseo, signal, undefined, turnId);
+  const learnAfterTurn = async (agent: Parameters<typeof learnFromInteraction>[0], paseo: Paseo, signal: AbortSignal, turnId: string) =>
+    (await learnFromInteraction(agent, paseo, signal, undefined, turnId)).status;
   return { learn, lookup, learnAfterTurn };
 }
