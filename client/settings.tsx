@@ -1,19 +1,21 @@
 import type { PaseoApi } from "@getpaseo/client";
-import { usePaseo, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
 import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus } from "../shared/contracts.ts";
 import { ActionButton, Badge, Banner, Disclosure, Divider, Field, font, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import { DatabaseSettings, type Language } from "./memory.tsx";
 import { StyleRuleEditor } from "./style-rules.tsx";
+import { AgentSettings, SettingsFeedback } from "./agent-settings.tsx";
+import { preferences } from "../shared/agents.ts";
 
 type Theme = PluginSurfaceProps["theme"];
 type Status = z.output<typeof memoryStatus.output>;
 type SearchResult = z.output<typeof memorySearch.output>;
 type Managed = SearchResult["memories"][number];
 type Kind = Managed["kind"] | "style";
-type Page = "rules" | "memories" | "connection";
+type Page = "rules" | "memories" | "agents" | "connection";
 type ScopeKind = "host" | "project" | "workspace";
 type ScopeFilter = { kind: ScopeKind; id?: string } | undefined;
 type Target = { id: string; name: string };
@@ -28,9 +30,9 @@ const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
 const successOutcomes = new Set<Outcome>(["updated", "deleted", "created", "pinned", "unpinned"]);
 
 const ko = {
-  sections: { title: "장기기억", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
-  pages: { rules: "저장 규칙", memories: "저장된 기억", connection: "연결·안내" },
-  connect: "기억을 저장하려면 먼저 ‘연결·안내’에서 DB를 열어 주세요.",
+  sections: { title: "장기기억과 에이전트", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
+  pages: { rules: "저장 규칙", memories: "저장된 기억", agents: "에이전트 연결", connection: "DB·안내" },
+  connect: "기억을 저장하려면 먼저 ‘DB·안내’에서 데이터베이스를 열어 주세요.",
   paused: "자동 학습이 꺼져 있습니다. 규칙을 적용하려면 위에서 자동 학습을 켜 주세요.",
   empty: "저장된 스타일이 없습니다. ‘저장 규칙’에 등록한 말머리로 답변 방식을 요청해 보세요.",
   styleHint: "저장된 문구를 수정하거나 삭제할 수 있습니다. 이미 열린 대화에는 이전 문구가 남을 수 있습니다.",
@@ -93,8 +95,8 @@ const ko = {
 };
 
 const en: typeof ko = {
-  sections: { title: "Long-term memory", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory" },
-  pages: { rules: "Rules", memories: "Memories", connection: "Setup & help" },
+  sections: { title: "Memory & agents", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory" },
+  pages: { rules: "Rules", memories: "Memories", agents: "Agents", connection: "Setup & help" },
   connect: "Open a database in Setup & help to save memories.",
   paused: "Learning is off. Turn it on above to use these rules.",
   empty: "No styles saved yet. Start a request with a phrase from Rules to set a response style.",
@@ -229,6 +231,27 @@ function StatusDetails({ theme, compact, status, t, selections }: { theme: Theme
   </>;
 }
 
+function SettingsTabs({ theme, compact, labels, page, disabled, select }: {
+  theme: Theme; compact: boolean; labels: Dictionary["pages"]; page: Page; disabled: boolean; select: (page: Page) => void;
+}) {
+  const rows: Page[][] = compact ? [["rules", "memories"], ["agents", "connection"]] : [["rules", "memories", "agents", "connection"]];
+  const { colors } = theme;
+  return <View accessibilityRole="tablist" style={{ backgroundColor: colors.surface2, padding: 4, gap: 4, borderRadius: 10 }}>
+    {rows.map((row) => <View key={row[0]} style={{ flexDirection: "row", gap: 4 }}>
+      {row.map((id) => <Pressable key={id} accessibilityRole="tab" accessibilityState={{ selected: page === id, disabled }}
+        aria-selected={page === id} disabled={disabled} onPress={() => select(id)}
+        style={({ pressed }) => ({
+          flex: 1, alignItems: "center", justifyContent: "center", minHeight: compact ? 40 : 36, padding: 6, borderRadius: 7,
+          backgroundColor: page === id ? colors.surface0 : undefined, opacity: pressed ? 0.65 : 1,
+          borderWidth: 1, borderColor: page === id ? colors.border : colors.surface2,
+        })}>
+        <Text style={{ color: page === id ? colors.foreground : colors.foregroundMuted, textAlign: "center",
+          fontSize: font(theme, "sm"), fontWeight: page === id ? "600" : "400" }}>{labels[id]}</Text>
+      </Pressable>)}
+    </View>)}
+  </View>;
+}
+
 export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const paseo = usePaseo();
   const getStatus = useRpc(memoryStatus);
@@ -237,7 +260,9 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const remove = useRpc(memoryDelete);
   const pin = useRpc(memoryPin);
   const create = useRpc(memoryCreate);
-  const [language, setLanguage] = useState<Language>("ko");
+  const settings = useSettings(preferences);
+  const language: Language = settings.status === "ready" && settings.values.english ? "en" : "ko";
+  const [narrow, setNarrow] = useState(false);
   const [status, setStatus] = useState<Status>();
   const [statusError, setStatusError] = useState<string>();
   const [directory, setDirectory] = useState<Directory>({ hosts: [], projects: [], workspaces: [] });
@@ -386,7 +411,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const filterTargets = scopeFilter?.kind === "project" ? directory.projects : scopeFilter?.kind === "workspace" ? directory.workspaces : undefined;
   const createTargets = createScope === "project" ? directory.projects : createScope === "workspace" ? directory.workspaces : undefined;
 
-  const compact = layout.compact;
+  const compact = layout.compact || narrow;
   const banner = (value: Notice) => <Banner theme={theme} tone={value.kind === "error" ? "danger" : successOutcomes.has(value.status) ? "success" : "warning"} text={describe(value)} />;
 
   const gap = compact ? 16 : 20;
@@ -394,34 +419,36 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const tone = status?.connected ? theme.colors.statusSuccess : status?.lastError ? theme.colors.statusDanger : theme.colors.statusWarning;
   return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} keyboardShouldPersistTaps="handled"
     contentContainerStyle={{ padding: compact ? 12 : 20, gap, maxWidth: 880, width: "100%", alignSelf: "center" }}>
-    <View style={{ gap: 12 }}>
+    <View style={{ gap: 12 }} onLayout={({ nativeEvent }) => setNarrow(nativeEvent.layout.width < 480)}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <Row>
           <Text accessibilityRole="header" style={{ color, fontWeight: "600", fontSize: font(theme, "lg") }}>{t.sections.title}</Text>
           {status && <Row>
             <View style={{ height: 7, width: 7, borderRadius: 4, backgroundColor: tone }} />
-            <Text style={{ color: muted, fontSize: font(theme, "sm") }}>{connection}</Text>
+            <Text style={{ color: muted, fontSize: font(theme, "sm") }}>DB {connection}</Text>
           </Row>}
         </Row>
-        <Segmented<Language> theme={theme} value={language} options={[{ value: "ko", label: "한국어" }, { value: "en", label: "English" }]} onChange={setLanguage} />
+        <Segmented<Language> theme={theme} disabled={settings.status !== "ready" || settings.saving}
+          value={settings.status === "ready" ? language : undefined} options={[{ value: "ko", label: "한국어" }, { value: "en", label: "English" }]}
+          onChange={(next) => { if (settings.status === "ready" && next !== language) void settings.save({ ...settings.values, english: next === "en" }, settings.revision); }} />
       </View>
-      <Segmented<Page> theme={theme} value={page} disabled={busy}
-        options={([ "rules", "memories", "connection" ] as const).map((value) => ({ value, label: t.pages[value] }))}
-        onChange={setPage} />
-      {statusError && <Banner theme={theme} tone="danger" text={t.status.loadFailed(statusError)} />}
-      {!status && !statusError && <Text style={{ color: muted }}>{t.status.loading}</Text>}
-      {status && !status.connected && page !== "connection" && <Banner theme={theme} tone="warning" text={t.connect} />}
+      <SettingsFeedback theme={theme} settings={settings} />
+      <SettingsTabs theme={theme} compact={compact} page={page} disabled={busy} labels={t.pages} select={setPage} />
+      {page !== "agents" && statusError && <Banner theme={theme} tone="danger" text={t.status.loadFailed(statusError)} />}
+      {page !== "agents" && !status && !statusError && <Text style={{ color: muted }}>{t.status.loading}</Text>}
+      {status && !status.connected && (page === "memories" || page === "rules") && <Banner theme={theme} tone="warning" text={t.connect} />}
     </View>
+    {page === "agents" && <AgentSettings theme={theme} compact={compact} settings={settings} />}
     <View style={{ display: page === "rules" ? "flex" : "none", gap }}>
       <Section theme={theme} title={t.sections.automatic}>
-        <DatabaseSettings theme={theme} layout={layout} section="automatic" language={language} onChanged={() => void refreshStatus()} />
+        <DatabaseSettings theme={theme} layout={{ ...layout, compact }} section="automatic" language={language} onChanged={() => void refreshStatus()} />
       </Section>
       {status && !status.autoMemory.learn && <Banner theme={theme} tone="warning" text={t.paused} />}
       <StyleRuleEditor theme={theme} compact={compact} language={language} />
     </View>
     {page === "connection" && <>
       <Section theme={theme} title={t.sections.database}>
-        <DatabaseSettings theme={theme} layout={layout} section="connection" language={language} initialPath={status?.configuredPath ?? undefined} onChanged={reload} />
+        <DatabaseSettings theme={theme} layout={{ ...layout, compact }} section="connection" language={language} initialPath={status?.configuredPath ?? undefined} onChanged={reload} />
       </Section>
       {status && <Section theme={theme} title={t.sections.general}
         trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.refresh} onPress={() => void refreshStatus()} />}>

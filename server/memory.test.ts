@@ -181,10 +181,11 @@ test("native permission hooks connect confirmed selections to one transaction", 
   const agent = { id: "agent", provider: "codex" };
   let appendCalls = 0;
   let currentProject = "project-a";
+  let parentAgentId: string | undefined;
   let onSource = () => {};
   const handle = {
     id: "agent", address: { serverId: "host-a" }, workspaceId: "workspace-a", cwd: "E:\\project",
-    refresh: async () => ({ agent: {} }),
+    refresh: async () => ({ agent: { parentAgentId } }),
     timeline: {
       refetch: async () => { onSource(); return { projection: "projected", epoch: "epoch", error: null, staleCursor: false, reset: false, gap: false, entries: [{ item: { type: "user_message", text: "source text", messageId: "message" }, seqStart: 1, seqEnd: 1 }] }; },
       append: async () => { appendCalls++; },
@@ -240,6 +241,14 @@ test("native permission hooks connect confirmed selections to one transaction", 
     await hooks["agent.permission.after"]!({ agent, requestId: changedRequest.id, resolution: answer }, hookContext);
     assert.equal((await status(changed.proposalId)).status, "failed");
     currentProject = "project-a";
+    const attached = await start();
+    const attachedRequest = requestFor(attached, "request-attach");
+    await hooks["agent.permission.before"]!({ agent, request: attachedRequest }, hookContext);
+    parentAgentId = "new-parent";
+    await hooks["agent.permission.after"]!({ agent, requestId: attachedRequest.id, resolution: answer }, hookContext);
+    assert.equal((await status(attached.proposalId)).status, "failed");
+    await assert.rejects(start, /Child sessions/);
+    parentAgentId = undefined;
     const aborted = await start();
     const abortRequest = requestFor(aborted, "request-4");
     await hooks["agent.permission.before"]!({ agent, request: abortRequest }, hookContext);

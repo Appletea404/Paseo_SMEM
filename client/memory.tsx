@@ -1,7 +1,8 @@
-import { useRpc, type PluginAgentPanelProps, type PluginHostProps } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, type PluginAgentPanelProps, type PluginHostProps } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { autoSettings, memoryStatus, setDatabase } from "../shared/contracts.ts";
+import { preferences } from "../shared/agents.ts";
 import { ActionButton, Banner, Divider, Field, Section, SettingRow, SwitchRow } from "./controls.tsx";
 
 export type Language = "ko" | "en";
@@ -99,6 +100,8 @@ export function DatabaseSettings({ theme, layout, language = "ko", initialPath, 
 
 export function MemoryPanel({ theme, layout }: PluginAgentPanelProps) {
   const status = useRpc(memoryStatus);
+  const settings = useSettings(preferences);
+  const language = settings.status === "ready" && settings.values.english ? "en" : "ko";
   const [initialPath, setInitialPath] = useState<string>();
   useEffect(() => {
     let active = true;
@@ -106,6 +109,6 @@ export function MemoryPanel({ theme, layout }: PluginAgentPanelProps) {
     return () => { active = false; };
   }, [status]);
   return <ScrollView style={{ backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 16 }}>
-    <Section theme={theme}><DatabaseSettings theme={theme} layout={layout} initialPath={initialPath} /></Section>
+    <Section theme={theme}><DatabaseSettings theme={theme} layout={layout} language={language} initialPath={initialPath} /></Section>
   </ScrollView>;
 }

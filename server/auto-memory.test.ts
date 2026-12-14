@@ -500,6 +500,20 @@ test("opt-out, background, child, scheduled and unsupported sessions retain only
   assert.deepEqual((await f.open()).tools.map((tool: { name: string }) => tool.name), approvals);
 });
 
+test("attaching a running agent blocks its previously issued tools even with stale events and timeline metadata", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.learn(), "saved");
+  assert.equal((await f.lookup()).length, 1);
+  const refresh = f.handle.refresh;
+  f.handle.refresh = async () => ({ agent: { ...f.agent, labels: { "paseo.parent-agent-id": "another" } } });
+  assert.deepEqual(await f.lookup(), []);
+  await f.complete("앞으로 표로 정리해 주세요", "after-attach");
+  assert.equal(f.list().total, 0);
+  f.handle.refresh = refresh;
+  await f.complete("앞으로 표로 정리해 주세요", "detached");
+  assert.equal(f.list().total, 1);
+});
+
 test("independent persisted toggles gate old tools and keep approved-only startup intact", async (t) => {
   const f = await fixture(t);
   assert.equal(await f.learn(), "saved");

@@ -58,7 +58,7 @@ type ToggleSwitchProps = { theme: Theme; value: boolean; onToggle: () => void; d
 export function ToggleSwitch({ theme, value, onToggle, disabled, accessibilityLabel }: ToggleSwitchProps) {
   const { colors } = theme;
   return <Pressable accessibilityRole="switch" accessibilityState={{ checked: value, disabled: Boolean(disabled) }} accessibilityLabel={accessibilityLabel}
-    disabled={disabled} hitSlop={8} onPress={onToggle}>
+    aria-checked={value} disabled={disabled} hitSlop={8} onPress={onToggle}>
     {({ pressed }) => <View style={{
       width: 40, height: 24, borderRadius: radius.track, borderWidth: 1, paddingHorizontal: 2, flexDirection: "row", alignItems: "center",
       justifyContent: value ? "flex-end" : "flex-start", backgroundColor: value ? colors.accent : colors.surface2, borderColor: value ? colors.accent : colors.border,
@@ -89,7 +89,8 @@ export function Segmented<V extends string>({ theme, value, options, onChange, d
   }}>
     {options.map((option) => {
       const selected = option.value === value;
-      return <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ disabled: Boolean(disabled), selected }} disabled={disabled} onPress={() => onChange(option.value)}
+      return <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ disabled: Boolean(disabled), selected }}
+        aria-pressed={selected} disabled={disabled} onPress={() => onChange(option.value)}
         style={({ pressed }) => ({
           borderRadius: radius.segment, minHeight: 32, paddingHorizontal: 9, paddingVertical: 5, justifyContent: "center", alignItems: "center",
           borderWidth: 1, borderColor: selected ? colors.border : colors.surface2, backgroundColor: selected ? colors.surface0 : undefined,

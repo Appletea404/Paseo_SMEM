@@ -6,6 +6,7 @@ import { session } from "./context.ts";
 import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
 import { matchedTrigger, styleKey } from "./style.ts";
+import { hasParent } from "../shared/agents.ts";
 
 type Paseo = Parameters<typeof session>[0];
 type Handle = Awaited<ReturnType<typeof session>>["handle"];
@@ -15,7 +16,7 @@ type UserEntry = Entry & { item: { type: "user_message"; text: string; clientMes
 type SessionMetadata = { background?: boolean; internal?: boolean; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> };
 
 export function isChildSession(session: SessionMetadata) {
-  return Boolean(session.parentAgentId || session.labels?.["paseo.parent-agent-id"] || session.labels?.["paseo.parent-server-id"]);
+  return hasParent(session);
 }
 
 export function autoEligible(provider: string, session: SessionMetadata) {
@@ -41,7 +42,8 @@ function isSynthetic({ item }: Entry) {
 }
 
 async function currentInteraction(paseo: Paseo, agentId: string, provider: string, completedTurnId?: string) {
-  const { context, handle } = await session(paseo, agentId);
+  const { context, handle, agent } = await session(paseo, agentId);
+  if (!autoEligible(provider, agent)) return;
   const activeTurnId = handle.current()?.activeTurn?.turnId;
   const turnId = completedTurnId ?? activeTurnId;
   if (context.agentId !== agentId || !turnId || (activeTurnId && activeTurnId !== turnId)) return;

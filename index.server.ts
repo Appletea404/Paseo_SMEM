@@ -6,6 +6,7 @@ import { z } from "zod";
 import { actualNativeStatusSchema, autoSettings, defaultStyleRules, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, memorySuggestion, memorySuggestionResolve, proposeInput, setDatabase, sourceSchema, styleSettings } from "./shared/contracts.ts";
 import { autoEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText } from "./server/auto-memory.ts";
 import { MemoryService, verificationOf } from "./server/memory.ts";
+import { registerAgents } from "./server/attach-existing.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
 import { readRuntimeConfig, runtimeConfigPath, writeRuntimeConfig } from "./server/runtime.ts";
@@ -15,6 +16,7 @@ type HookContext = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1];
 type Environment = { paseo: HookContext["paseo"]; signal: AbortSignal; agentId: string; provider: string };
 
 export default function contribute(server: PluginServerContext) {
+  registerAgents(server);
   return contributeMemory(server, runtimeConfigPath());
 }
 
@@ -42,7 +44,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     if (!valid()) return { status: "failed" };
     let current: Awaited<ReturnType<typeof session>>;
     try { current = await session(environment.paseo, environment.agentId); } catch { return { status: "failed" }; }
-    if (!valid() || !sameContext(proposal.context, current.context)) return { status: "failed" };
+    if (!valid() || isChildSession(current.agent) || !sameContext(proposal.context, current.context)) return { status: "failed" };
     try { await findSource(current.handle, proposal.source.locator); } catch { return { status: "failed" }; }
     if (!valid()) return { status: "failed" };
     const id = createHash("sha256").update(JSON.stringify([proposal.context.serverId, proposal.agentId, input.finalRequestId, proposal.id, proposal.revision])).digest("hex");
@@ -59,7 +61,8 @@ export function contributeMemory(server: PluginServerContext, configPath: string
         const serverId = paseo.agents.ref(agent.id).address.serverId;
         return { structuredContent: actualNativeStatusSchema.parse(await review.status(serverId, agent.id, input.proposalId, input.revision)) };
       }
-      const { handle, context } = await session(paseo, agent.id);
+      const { handle, context, agent: current } = await session(paseo, agent.id);
+      if (isChildSession(current)) throw new Error("Child sessions cannot propose memories.");
       if (input.action === "sources") return { structuredContent: z.object({ sources: z.array(sourceSchema) }).parse({ sources: await sources(handle) }) };
       if (!input.locator || !input.candidates) throw new Error("Propose requires locator and candidates.");
       if (agent.provider !== "codex" && agent.provider !== "claude") throw new Error("Unsupported provider.");

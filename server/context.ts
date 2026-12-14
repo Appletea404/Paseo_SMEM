@@ -12,7 +12,7 @@ export async function session(paseo: Paseo, agentId: string) {
   const workspace = await paseo.workspaces.ref(handle.workspaceId).refresh();
   if (!workspace) throw new Error("Workspace is unavailable.");
   const context = contextSchema.parse({ agentId: handle.id, serverId: handle.address.serverId, workspaceId: handle.workspaceId, projectId: workspace.projectId ?? null, cwd: handle.cwd ?? null, workspaceName: workspace.name ?? null });
-  return { handle, context };
+  return { handle, context, agent: snapshot.agent };
 }
 export async function sources(handle: Awaited<ReturnType<typeof session>>["handle"]) {
   const page = await handle.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 });
