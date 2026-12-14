@@ -1,4 +1,4 @@
-import type { StyleRules } from "../shared/contracts.ts";
+import type { StyleGroup, StyleRules } from "../shared/contracts.ts";
 
 // Match whole instructions. A style word inside a task, quote or example is not enough.
 const modifiers = new Map<string, string>([
@@ -13,6 +13,10 @@ const modifiers = new Map<string, string>([
   ["이모지없이", "이모지없이"], ["쉽게", "쉽게"], ["요약해서", "요약"], ["두괄식으로", "결론부터"],
 ]);
 const terms = [...modifiers.keys()].sort((a, b) => b.length - a.length);
+const englishKeys = new Map([
+  ["briefly", "짧게"], ["politely", "정중하게"],
+  ["in korean", "한국어"], ["in english", "영어"], ["in a table", "표"], ["in markdown", "마크다운"],
+]);
 
 // Only treat punctuation as part of a literal inside a complete request to append an ending.
 export function endingLiteral(text: string) {
@@ -28,7 +32,8 @@ export function endingLiteral(text: string) {
   return literal;
 }
 
-export function styleKey(text: string) {
+// Keep the keys used by existing occurrence, dismissal and mute hashes stable across upgrades.
+export function styleRepeatKey(text: string) {
   const plain = text.normalize("NFKC").trim().replace(/[.!。~…]+$/u, "").trim().toLowerCase();
   if (!plain || plain.length > 120 || /[\p{C}\p{Zl}\p{Zp}]/u.test(plain)) return;
   const ending = endingLiteral(plain);
@@ -59,6 +64,27 @@ export function styleKey(text: string) {
     rest = rest.slice(term.length).replace(/^,/, "");
   }
   if (keys.size) return [...keys].sort().join(" ");
+}
+
+export function styleKey(text: string) {
+  const key = styleRepeatKey(text);
+  return key && (englishKeys.get(key) ?? key);
+}
+
+// Compare complete, recognized styles, not similar-looking words in arbitrary tasks.
+export function styleGroups(key: string | undefined): StyleGroup[] {
+  if (!key) return [];
+  if (key.startsWith("말끝 ")) return ["ending"];
+  const groups = new Set<StyleGroup>();
+  for (const part of key.split(" ")) {
+    if (["존댓말", "반말"].includes(part)) groups.add("speech");
+    else if (["한국어", "영어"].includes(part)) groups.add("language");
+    else if (["짧게", "자세히"].includes(part) || /^\d+(줄|문장)/.test(part)) groups.add("length");
+    else if (["표", "목록", "마크다운"].includes(part)) groups.add("format");
+    else if (["결론부터", "요점부터", "단계별로"].includes(part)) groups.add("order");
+    else if (["공손하게", "정중하게", "친절하게"].includes(part)) groups.add("tone");
+  }
+  return [...groups];
 }
 
 export function matchedTrigger(text: string, triggers: StyleRules["triggers"]) {

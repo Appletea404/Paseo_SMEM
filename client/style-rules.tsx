@@ -7,7 +7,7 @@ import type { Language } from "./memory.tsx";
 
 const ko = {
   title: "스타일 저장 규칙", triggers: "한 번에 저장할 말머리",
-  help: "요청을 이 말머리로 시작하면 뒤에 오는 내용을 기억합니다. ×를 누르면 목록에서 빠집니다.",
+  help: "이 말머리로 시작한 요청을 기억합니다. 기존 스타일과 겹치면 두 문구를 보여 드리고 선택한 뒤에만 변경합니다. ×를 누르면 말머리가 빠집니다.",
   placeholder: "새 말머리 입력", add: "추가", remove: (word: string) => `${word} 삭제`,
   example: (word: string) => `“${word} 존댓말로 답해 주세요” → “존댓말로 답해 주세요”`,
   empty: "등록한 말머리가 없습니다. 기존 영문 지시와 모든 프로젝트에 대한 지시는 별도로 인식합니다.",
@@ -15,7 +15,7 @@ const ko = {
   full: "말머리는 12개까지 등록할 수 있습니다.",
   mode: "반복 요청 처리", auto: "자동 저장", confirm: "확인 후 저장", off: "끄기",
   hints: {
-    auto: "말투·길이·언어·형식처럼 알아볼 수 있는 스타일만 자동으로 저장합니다. 그 외 반복 요청은 먼저 확인합니다.",
+    auto: "새 스타일은 자동으로 저장합니다. 기존 스타일과 겹치거나 스타일로 분류되지 않은 반복 요청은 먼저 확인합니다.",
     confirm: "대화에 표시되는 확인 카드에서 문구와 범위를 검토한 뒤 저장합니다.",
     off: "반복 요청을 집계하거나 제안하지 않습니다. 말머리로 시작하는 지시는 계속 인식합니다.",
   },
@@ -28,14 +28,14 @@ const ko = {
 };
 const en: typeof ko = {
   title: "Style rules", triggers: "Save on first request",
-  help: "Start a request with a phrase below to remember what follows. Select × to remove a phrase.",
+  help: "Start a request with a phrase below to remember what follows. If styles overlap, compare both and choose before the change takes effect. Select × to remove a phrase.",
   placeholder: "New phrase", add: "Add", remove: (word) => `Remove ${word}`,
   example: (word) => `“${word} reply briefly” → “reply briefly”`,
   empty: "No custom phrases. Built-in English and all-project directives still work.",
   invalid: "Use 2–32 letters, numbers and spaces.", duplicate: "This phrase is already on the list.", full: "You can add up to 12 phrases.",
   mode: "Repeated requests", auto: "Automatic", confirm: "Ask first", off: "Off",
   hints: {
-    auto: "Save recognized styles such as tone, length, language or format. Ask before saving other repeated requests.",
+    auto: "Save new styles automatically. Ask first when styles overlap or a repeated request is not a recognized style.",
     confirm: "Review the wording and scope on a card in the conversation before saving.",
     off: "Stop counting and suggesting repeated requests. Explicit directives still work.",
   },

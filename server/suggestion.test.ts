@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -178,6 +178,97 @@ test("saving an edited card stores one automatic memory and blocks both wordings
   assert.deepEqual(f.query("SELECT scope_kind, scope_id FROM auto_memories WHERE text = ?", "커밋 전 테스트 실행"), [{ scope_kind: "host", scope_id: "host-a" }]);
   await f.repeat("커밋 전 테스트", 3, { projectId: "project-b" });
   assert.equal(f.state.cards.length, 2);
+});
+
+test("a pending style is never applied if posting the card fails, it expires, or the user keeps the original", async (t) => {
+  const f = fixture(t);
+  const session = f.session("agent");
+  await session.complete("앞으로 존댓말로");
+  f.state.failAppend = true;
+  await session.complete("앞으로 반말로");
+  assert.equal(f.state.cards.length, 0);
+  assert.deepEqual(f.query("SELECT status, text FROM memory_suggestions"), [{ status: "expired", text: "" }]);
+  f.state.failAppend = false;
+  await session.complete("앞으로 반말로");
+  const { generation, suggestion } = f.card();
+  assert.equal(suggestion.origin, "directive");
+  f.state.clock += 7 * day;
+  assert.equal(f.resolve({ generation, suggestionId: suggestion.id, revision: suggestion.revision, action: "save",
+    scope: "local", text: suggestion.text, overlapToken: suggestion.overlap.token }).status, "expired");
+  await session.complete("앞으로 반말로");
+  const fresh = f.card();
+  assert.equal(f.resolve({ generation, suggestionId: fresh.suggestion.id, revision: fresh.suggestion.revision, action: "dismiss" }).status, "dismissed");
+  assert.deepEqual(f.query("SELECT text FROM auto_memories"), [{ text: "존댓말로" }]);
+});
+
+test("a second provider can act on the same pending change once without expiring the original card", async (t) => {
+  const f = fixture(t);
+  const a = f.session("original", { provider: "codex" });
+  const b = f.session("next", { provider: "claude" });
+  await a.complete("앞으로 존댓말로");
+  await a.complete("앞으로 반말로");
+  const first = f.card();
+  f.state.failAppend = true;
+  await b.complete("앞으로 반말로");
+  assert.equal(f.card().suggestion.status, "pending");
+  f.state.failAppend = false;
+  await b.complete("앞으로 반말로", "second-turn");
+  await b.complete("앞으로 반말로", "second-turn");
+  assert.deepEqual(f.state.cards.map((card) => card.agentId), ["original", "next"]);
+  assert.equal(f.state.cards[1]?.data.suggestionId, first.suggestion.id);
+  assert.deepEqual(f.query("SELECT text FROM auto_memories"), [{ text: "존댓말로" }]);
+  const { generation, suggestion } = f.card();
+  const choice = { action: "save", generation, suggestionId: suggestion.id, revision: suggestion.revision, scope: "local",
+    text: suggestion.text, overlapToken: suggestion.overlap.token };
+  assert.equal(f.resolve(choice).status, "saved");
+  assert.equal(f.resolve(choice).status, "conflict");
+  assert.equal(f.card(first.suggestion.id).suggestion.status, "saved");
+  await a.complete("앞으로 존댓말로");
+  const back = f.card();
+  assert.equal(f.resolve({ ...choice, suggestionId: back.suggestion.id, text: back.suggestion.text, overlapToken: back.suggestion.overlap.token }).status, "saved");
+  await b.complete("앞으로 반말로", "second-turn");
+  assert.equal(f.state.cards.length, 3);
+});
+
+test("editing a regular card into an overlapping style also requires approval to replace it", async (t) => {
+  const f = fixture(t);
+  await f.session("source").complete("앞으로 한국어로");
+  const card = await f.pending("커밋 전 테스트");
+  const change = { action: "save", ...card, scope: "local", text: "영어로" };
+  const review = f.resolve(change);
+  assert.equal(review.status, "overlap");
+  assert.equal(review.overlap.existing[0].text, "한국어로");
+  assert.equal(f.card().suggestion.status, "pending");
+  assert.equal(f.resolve({ ...change, overlapToken: review.overlap.token }).status, "saved");
+});
+
+test("a user-requested comparison is still shown when all five background suggestion slots are full", async (t) => {
+  const f = fixture(t);
+  const a = f.session("explicit");
+  await a.complete("앞으로 존댓말로");
+  for (const text of ["목록은 번호로 정리", "출력은 한 블록으로", "예시는 두 개씩", "커밋 전 테스트", "답변 첫 줄에 요약"]) {
+    await f.pending(text);
+  }
+  await a.complete("앞으로 반말로");
+  assert.equal(f.state.cards.length, 6);
+  assert.equal(f.card().suggestion.overlap.existing[0].text, "존댓말로");
+  assert.deepEqual(f.query("SELECT text FROM auto_memories"), [{ text: "존댓말로" }]);
+});
+
+test("English styles keep their existing mute hashes and compare against Korean equivalents", async (t) => {
+  const f = fixture(t);
+  const target = await f.pending("Reply briefly.");
+  const oldHash = createHash("sha256").update(JSON.stringify(["host-a", ["style", "briefly"]])).digest("hex");
+  assert.equal(f.query("SELECT hash FROM memory_suggestions")[0]?.hash, oldHash);
+  assert.equal(f.resolve({ action: "mute", ...target }).status, "muted");
+  await f.repeat("Answer concisely.", 3);
+  assert.equal(f.state.cards.length, 1);
+  const a = f.session("english");
+  await a.complete("앞으로 짧게");
+  await a.complete("From now on, reply briefly.");
+  assert.equal(f.state.cards.length, 1);
+  await a.complete("앞으로 자세히");
+  assert.deepEqual(f.card().suggestion.overlap.existing, [{ text: "짧게", scope: "project", groups: ["length"] }]);
 });
 
 test("an existing automatic memory is kept unchanged and reported as a duplicate", async (t) => {

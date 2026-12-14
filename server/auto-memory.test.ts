@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
-import { defaultStyleRules, memoryEdit, memorySearch, styleSettings, type StyleRules } from "../shared/contracts.ts";
+import { defaultStyleRules, memoryEdit, memorySearch, memorySuggestion, memorySuggestionItem, memorySuggestionResolve, styleSettings, type StyleRules } from "../shared/contracts.ts";
 
 const scratch = tmpdir();
 const preference = "Include the exact failing test name in failure reports.";
@@ -88,6 +88,22 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     return result.rules;
   }
   const list = (kind = "style") => service.handlers["memory.search"]!({ kind, query: "" });
+  function review() {
+    const item = session.notices.at(-1);
+    assert.equal(item?.kind, memorySuggestionItem.kind);
+    const input = memorySuggestionItem.schema.parse(item?.data);
+    const { generation, suggestion } = memorySuggestion.output.parse(service.handlers["memory.suggestion"]!(input));
+    assert.ok(generation && suggestion?.status === "pending" && suggestion.overlap);
+    const target = { ...input, generation, revision: suggestion.revision };
+    function choose(action: "save" | "dismiss" = "save", changes: object = {}) {
+      const data = memorySuggestionResolve.input.parse(action === "save" ? {
+        ...target, action, text: suggestion!.text, scope: suggestion!.requestedScope ?? "local",
+        overlapToken: suggestion!.overlap!.token, ...changes,
+      } : { ...target, action });
+      return memorySuggestionResolve.output.parse(service.handlers["memory.suggestion.resolve"]!(data));
+    }
+    return { suggestion, choose };
+  }
   const open = () => service.hooks["agent.open.before"]!({ request: session.request }, session.environment);
   const { tools }: { tools: AgentToolDefinition[] } = await open();
   async function call(name: string, input: object) {
@@ -95,7 +111,7 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     const result = await tool.execute(tool.input.parse(input), session.environment as unknown as Parameters<AgentToolDefinition["execute"]>[1]);
     return result.structuredContent;
   }
-  return { ...service, ...session, open, configPath, databasePath, complete, rules, list, call,
+  return { ...service, ...session, open, configPath, databasePath, complete, rules, list, call, review,
     learn: async (text = preference, kind = "preference") => (await call("memory_auto_learn", { text, kind }) as { status: string }).status,
     lookup: async (query = "failing test") => (await call("memory_auto_lookup", { query }) as { memories: { text: string; scope: string }[] }).memories,
   };
@@ -106,11 +122,128 @@ const directiveWithEnding = `앞으로는 ${ending}`;
 const newEnding = "말끝에 레후 란 단어 붙여봐";
 const capabilities = { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false };
 
+test("a new ending waits for a choice and keeping the original does not store the proposal", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "initial");
+  await f.complete(`앞으로 ${newEnding}`, "candidate");
+  assert.equal(f.list().total, 1);
+  assert.equal(f.notices.length, 2);
+  const { suggestion, choose } = f.review();
+  assert.equal(suggestion.text, newEnding);
+  assert.deepEqual(suggestion.overlap?.existing, [{ text: ending, scope: "project", groups: ["ending"] }]);
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /"일지도\?"/);
+  assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+  assert.equal(choose("save", { overlapToken: undefined }).status, "overlap");
+  assert.equal(f.list().total, 1);
+  assert.deepEqual(choose("dismiss"), { status: "dismissed" });
+  assert.deepEqual(choose(), { status: "conflict" });
+  assert.equal(f.list().total, 1);
+  await f.complete(`앞으로 ${newEnding}`, "candidate");
+  assert.equal(f.notices.length, 2);
+  await f.complete(`앞으로 ${newEnding}`, "new-request");
+  assert.deepEqual(f.review().choose(), { status: "saved" });
+  assert.equal(f.list().total, 2);
+});
+
+test("the tool and after-turn hook produce one comparison and no unconfirmed style", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "initial");
+  f.agent.activeTurn = { turnId: "change" };
+  f.setUser(`앞으로 ${newEnding}`);
+  assert.equal(await f.learn(newEnding), "suggested");
+  await f.complete(`앞으로 ${newEnding}`, "change");
+  assert.equal(f.notices.length, 2);
+  assert.equal(f.list().total, 1);
+  const review = f.review();
+  assert.equal(review.choose().status, "saved");
+  assert.equal(review.choose().status, "conflict");
+  assert.equal(f.notices.filter(item => item.kind === "auto-memory-saved").length, 1);
+});
+
+test("a stale card cannot replace a different style or silently approve an edited draft", async (t) => {
+  const f = await fixture(t);
+  await f.complete("앞으로 한국어로 답해줘", "initial");
+  await f.complete("앞으로 영어로 답해줘", "first-change");
+  const first = f.review();
+  assert.deepEqual(first.suggestion.overlap?.existing[0]?.groups, ["language"]);
+  const edited = first.choose("save", { text: "영어로 짧게 답해줘" });
+  assert.equal(edited.status, "overlap");
+  assert.notEqual(edited.overlap?.token, first.suggestion.overlap?.token);
+  await f.complete("앞으로 영어로 존댓말로 답해줘", "other-change");
+  assert.equal(f.review().choose().status, "saved");
+  const stale = first.choose();
+  assert.equal(stale.status, "overlap");
+  assert.equal(stale.overlap?.existing[0]?.text, "영어로 존댓말로 답해줘");
+  assert.equal(f.list().total, 2);
+  assert.equal(first.choose("save", { overlapToken: stale.overlap?.token }).status, "saved");
+  assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /한국어로|존댓말로/);
+  assert.equal(f.list().memories[1].previousStyle, true);
+});
+
+test("new speech, language, length, tone, format and ordering choices replace only overlapping styles", async (t) => {
+  const f = await fixture(t);
+  const cases = [
+    ["존댓말로", "반말로", "speech"], ["한국어로", "영어로", "language"], ["세 줄 이내로", "한 줄로", "length"],
+    ["정중하게", "친절하게", "tone"], ["표로", "목록으로", "format"], ["결론부터", "단계별로", "order"],
+  ] as const;
+  for (const [old, next, group] of cases) {
+    await f.complete(`앞으로 ${old}`, old);
+    await f.complete(`앞으로 ${next}`, next);
+    const review = f.review();
+    assert.deepEqual(review.suggestion.overlap?.existing, [{ text: old, scope: "project", groups: [group] }]);
+    assert.equal(review.choose().status, "saved");
+  }
+  f.agent.activeTurn = { turnId: "lookup" };
+  f.setUser("스타일 확인");
+  for (const [old, next] of cases) {
+    assert.deepEqual(await f.lookup(old), []);
+    assert.equal((await f.lookup(next))[0]?.text, next);
+  }
+  await f.complete("앞으로 한국어로 존댓말로 답해줘", "mixed");
+  const combined = f.review().suggestion.overlap?.existing;
+  assert.deepEqual(combined?.map(item => item.text).sort(), ["반말로", "영어로"].sort());
+});
+
+test("the card compares an inherited style locally and does not overwrite a host default", async (t) => {
+  const f = await fixture(t);
+  await f.complete(`앞으로 모든 프로젝트에서 ${ending}`, "host");
+  await f.complete(`앞으로 ${newEnding}`, "local");
+  const change = f.review();
+  assert.equal(change.suggestion.requestedScope, "local");
+  assert.equal(change.suggestion.overlap?.existing[0]?.scope, "host");
+  assert.equal(change.choose("save", { scope: "host" }).status, "overlap");
+  assert.equal(change.choose().status, "saved");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+  f.workspace.projectId = "project-b";
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /일지도/);
+  await f.complete(`앞으로 모든 프로젝트에서 ${newEnding}`, "all");
+  const common = f.review();
+  assert.equal(common.suggestion.requestedScope, "host");
+  assert.equal(common.choose().status, "saved");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+});
+
+test("a reviewed style can be proposed again by fresh repetition after a different choice", async (t) => {
+  const f = await fixture(t);
+  f.rules({ threshold: 2 });
+  await f.complete(directiveWithEnding, "a");
+  await f.complete(`앞으로 ${newEnding}`, "b");
+  assert.equal(f.review().choose().status, "saved");
+  await f.complete(directiveWithEnding, "back");
+  assert.equal(f.review().choose().status, "saved");
+  await f.complete(newEnding, "repeat-one");
+  await f.complete(newEnding, "repeat-two");
+  assert.equal(f.notices.length, 4);
+  assert.equal(f.review().choose().status, "saved");
+  assert.equal(f.list().total, 2);
+});
+
 test("a provider switch picks up the exact current ending on every interactive open without calling a tool", async (t) => {
   const f = await fixture(t);
   f.agent.provider = f.request.provider = "antigravity";
   await f.complete(directiveWithEnding, "first");
   await f.complete(`앞으로 ${newEnding}`, "change");
+  assert.equal(f.review().choose().status, "saved");
   for (const provider of ["codex", "claude", "omp", "antigravity"]) {
     const next = interaction(provider);
     next.agent.id = next.handle.id = next.page.agentId = next.request.agentId = "next";
@@ -186,6 +319,8 @@ test("the most recent ending wins, including when the user switches back to a pr
   await f.complete("앞으로는 말끝에 일지도? 란 말을 붙여줘", "first");
   await f.complete("앞으로 존댓말로", "tone");
   await f.complete(`앞으로 ${newEnding}`, "change");
+  assert.equal(f.list().total, 2);
+  assert.equal(f.review().choose().status, "saved");
   assert.equal(f.list().total, 3);
   assert.match(await prompt(), /레후/);
   assert.match(await prompt(), /존댓말/);
@@ -197,6 +332,8 @@ test("the most recent ending wins, including when the user switches back to a pr
   await f.complete("앞으로 말 끝에 '레후'라는 단어를 붙여 주세요.", "same");
   assert.equal(f.notices.length, 3);
   await f.complete(directiveWithEnding, "restore");
+  assert.match(await prompt(), /레후/);
+  assert.equal(f.review().choose().status, "saved");
   assert.match(await prompt(), /일지도\?/);
   assert.doesNotMatch(await prompt(), /레후/);
   assert.equal(f.list().total, 3);
@@ -225,6 +362,7 @@ test("the style list can restore a filtered-out earlier ending and deletion fall
   const f = await fixture(t);
   await f.complete(directiveWithEnding, "first");
   await f.complete(`앞으로 ${newEnding}`, "second");
+  assert.equal(f.review().choose().status, "saved");
   function find(query: string, latest: boolean) {
     const result = memorySearch.output.parse(f.handlers["memory.search"]!({ kind: "style", query, limit: 1 }));
     const item = result.memories[0];
@@ -237,7 +375,12 @@ test("the style list can restore a filtered-out earlier ending and deletion fall
   find("레후", true);
   const previous = find("일지도", false);
   const restore = memoryEdit.input.parse({ ...previous, text: previous.expectedText });
-  assert.deepEqual(f.handlers["memory.edit"]!(restore), { status: "updated" });
+  const preview = memoryEdit.output.parse(f.handlers["memory.edit"]!(restore));
+  assert.equal(preview.status, "overlap");
+  assert.equal(preview.overlap?.existing[0]?.text, newEnding);
+  find("레후", true);
+  const confirmed = memoryEdit.input.parse({ ...restore, overlapToken: preview.overlap?.token });
+  assert.deepEqual(f.handlers["memory.edit"]!(confirmed), { status: "updated" });
   assert.deepEqual(f.handlers["memory.edit"]!(restore), { status: "not_found" });
   f.handlers["memory.database"]!({ path: f.databasePath });
   const current = find("일지도", true);
@@ -248,16 +391,47 @@ test("the style list can restore a filtered-out earlier ending and deletion fall
   assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
 });
 
+test("confirmed edits keep both wordings available and changing back reuses the earlier row", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "original");
+  const edit = (text: string) => {
+    const { generation, memories } = memorySearch.output.parse(f.list());
+    const current = memories[0];
+    assert.ok(current?.kind === "auto" && current.latestEnding);
+    const target = { generation, kind: current.kind, rowid: current.rowid, hostId: current.hostId, scope: current.scope,
+      expectedText: current.text, expectedSourceHash: current.sourceHash, text };
+    const submit = (overlapToken?: string) => memoryEdit.output.parse(f.handlers["memory.edit"]!(memoryEdit.input.parse({ ...target, overlapToken })));
+    const preview = submit();
+    assert.equal(preview.status, "overlap");
+    assert.equal(preview.overlap?.existing[0]?.text, current.text);
+    assert.equal(f.list().memories[0].text, current.text);
+    return () => submit(preview.overlap?.token);
+  };
+  const finish = edit(newEnding);
+  assert.equal(finish().status, "updated");
+  assert.equal(f.list().total, 2);
+  assert.equal(f.list().memories[1].latestEnding, false);
+  assert.equal(finish().status, "conflict");
+  assert.equal(edit(ending)().status, "updated");
+  assert.equal(f.list().total, 2);
+  assert.equal(f.list().memories[0].text, ending);
+  assert.equal(f.list().memories[1].text, newEnding);
+  assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+});
+
 test("a replay of an earlier save cannot revert a later ending, but fresh repeated requests can", async (t) => {
   const f = await fixture(t);
   f.rules({ threshold: 2 });
   await f.complete(directiveWithEnding, "first");
   await f.complete(`앞으로 ${newEnding}`, "second");
+  assert.equal(f.review().choose().status, "saved");
   await f.complete(directiveWithEnding, "first");
   assert.equal(f.notices.length, 2);
   await f.complete(ending, "again-1");
   assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
   await f.complete("문장 끝에 ‘일지도?’라는 단어를 붙여 주세요", "again-2");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+  assert.equal(f.review().choose().status, "saved");
   assert.match((await f.open()).appendSystemPrompt.join("\n"), /일지도\?/);
   assert.equal(f.list().total, 2);
   assert.equal(f.notices.length, 3);
@@ -281,6 +455,7 @@ test("the current ending keeps one of the five style slots after other styles ar
   const f = await fixture(t);
   await f.complete(directiveWithEnding, "first");
   await f.complete(`앞으로 ${newEnding}`, "change");
+  assert.equal(f.review().choose().status, "saved");
   const other = ["친절하게", "한국어로", "존댓말로", "간결하게", "결론부터", "표로"];
   for (const text of other) await f.complete(`앞으로 ${text}`, text);
   const prompt = (await f.open()).appendSystemPrompt.join("\n");
@@ -448,6 +623,8 @@ test("ending literals are distinct, but quoting or changing the request wording 
   await f.complete("앞으로 말끝에 \"일지도?\"를 붙여줘", "3");
   await f.complete("다음부터 말끝에 ‘일지도?’라고 붙여 줘", "quoted");
   await f.complete("앞으로 말끝에 일지도! 란 어미를 붙여줘", "4");
+  assert.equal(f.list().total, 1);
+  assert.equal(f.review().choose().status, "saved");
   assert.equal(f.list().total, 2);
   assert.equal(f.notices.length, 2);
 });

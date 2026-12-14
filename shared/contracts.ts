@@ -39,6 +39,16 @@ export const styleRulesSchema = z.object({
   threshold: z.number().int().min(2).max(5),
 }).strict();
 export type StyleRules = z.infer<typeof styleRulesSchema>;
+const styleGroup = z.enum(["ending", "speech", "language", "length", "format", "order", "tone"]);
+export type StyleGroup = z.infer<typeof styleGroup>;
+const overlapToken = z.string().regex(/^[0-9a-f]{64}$/);
+const styleOverlapSchema = z.object({
+  token: overlapToken,
+  existing: z.array(z.object({
+    text: z.string(), scope: z.enum(["host", "project", "workspace"]), groups: z.array(styleGroup).min(1),
+  })).min(1),
+});
+export type StyleOverlap = z.infer<typeof styleOverlapSchema>;
 export const defaultStyleRules: StyleRules = {
   triggers: ["앞으로", "앞으로도", "앞으로는", "다음부터", "다음부터는", "이제부터", "항상"],
   repeatMode: "auto",
@@ -70,7 +80,7 @@ export const memoryStatus = defineRpc({
 const memoryKindSchema = z.enum(["approved", "auto", "style"]);
 export const managedMemorySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string(), pinned: z.boolean(), pinnable: z.boolean(), created: z.boolean() }),
-  z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), latestEnding: z.boolean().optional(), sourceHash: z.string() }),
+  z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), latestEnding: z.boolean().optional(), previousStyle: z.literal(true).optional(), sourceHash: z.string() }),
 ]);
 export const memorySearch = defineRpc({
   name: "memory.search",
@@ -85,8 +95,8 @@ const approvedTarget = z.object({ kind: z.literal("approved"), ...target, id: z.
 const autoTarget = z.object({ kind: z.literal("auto"), ...target, rowid: z.number().int().positive(), hostId: z.string().min(1), scope: viewScopeSchema });
 export const memoryEdit = defineRpc({
   name: "memory.edit",
-  input: z.discriminatedUnion("kind", [approvedTarget.extend({ text: memoryText }).strict(), autoTarget.extend({ text: memoryText }).strict()]),
-  output: z.object({ status: z.enum(["updated", "conflict", "not_found", "duplicate", "invalid"]), error: z.string().optional(), unpinned: z.boolean().optional() }),
+  input: z.discriminatedUnion("kind", [approvedTarget.extend({ text: memoryText }).strict(), autoTarget.extend({ text: memoryText, overlapToken: overlapToken.optional() }).strict()]),
+  output: z.object({ status: z.enum(["updated", "conflict", "not_found", "duplicate", "invalid", "overlap"]), error: z.string().optional(), unpinned: z.boolean().optional(), overlap: styleOverlapSchema.optional() }),
 });
 export const memoryDelete = defineRpc({
   name: "memory.delete",
@@ -121,15 +131,16 @@ export const memorySuggestion = defineRpc({
     generation: z.string().nullable(),
     suggestion: z.object({
       id: z.string().uuid(), revision: z.number().int().positive(), status: z.enum(["pending", "saved", "dismissed", "muted", "expired"]), text: z.string(),
-      origin: z.enum(["repeat", "agent"]), occurrences: z.number().int().min(1), localKind: z.enum(["project", "workspace"]), savedScope: z.enum(["local", "host"]).nullable(),
+      origin: z.enum(["repeat", "agent", "directive"]), occurrences: z.number().int().min(1), localKind: z.enum(["project", "workspace"]), savedScope: z.enum(["local", "host"]).nullable(),
+      requestedScope: z.enum(["local", "host"]).optional(), overlap: styleOverlapSchema.optional(),
     }).nullable(),
   }),
 });
 export const memorySuggestionResolve = defineRpc({
   name: "memory.suggestion.resolve",
   input: z.discriminatedUnion("action", [
-    z.object({ action: z.literal("save"), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive(), text: z.string().trim().min(1).max(240), scope: z.enum(["local", "host"]) }).strict(),
+    z.object({ action: z.literal("save"), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive(), text: z.string().trim().min(1).max(240), scope: z.enum(["local", "host"]), overlapToken: overlapToken.optional() }).strict(),
     z.object({ action: z.enum(["dismiss", "mute"]), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive() }).strict(),
   ]),
-  output: z.object({ status: z.enum(["saved", "duplicate", "dismissed", "muted", "conflict", "not_found", "invalid", "expired"]) }),
+  output: z.object({ status: z.enum(["saved", "duplicate", "dismissed", "muted", "conflict", "not_found", "invalid", "expired", "overlap"]), overlap: styleOverlapSchema.optional() }),
 });

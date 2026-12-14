@@ -3,10 +3,11 @@ import { usePaseo, useRpc, useSettings, type PluginSurfaceProps } from "@getpase
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
-import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus } from "../shared/contracts.ts";
+import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, type StyleOverlap } from "../shared/contracts.ts";
 import { ActionButton, Badge, Banner, Disclosure, Divider, Field, font, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import { DatabaseSettings, type Language } from "./memory.tsx";
 import { StyleRuleEditor } from "./style-rules.tsx";
+import { StyleComparison } from "./style-comparison.tsx";
 import { AgentSettings, SettingsFeedback } from "./agent-settings.tsx";
 import { preferences } from "../shared/agents.ts";
 
@@ -20,10 +21,14 @@ type ScopeKind = "host" | "project" | "workspace";
 type ScopeFilter = { kind: ScopeKind; id?: string } | undefined;
 type Target = { id: string; name: string };
 type Directory = { hosts: Target[]; projects: Target[]; workspaces: Target[] };
-type Outcome = z.output<typeof memoryEdit.output>["status"] | z.output<typeof memoryDelete.output>["status"] | z.output<typeof memoryPin.output>["status"]
+type Outcome = Exclude<z.output<typeof memoryEdit.output>["status"], "overlap"> | z.output<typeof memoryDelete.output>["status"] | z.output<typeof memoryPin.output>["status"]
   | z.output<typeof memoryCreate.output>["status"] | "updatedUnpinned" | "restored";
 type Notice = { kind: "outcome"; status: Outcome } | { kind: "error"; detail: string };
-type Action = { type: "edit"; text: string } | { type: "delete" } | { type: "pin"; pinned: boolean };
+type Action = { type: "edit"; text: string; overlapToken?: string } | { type: "delete" } | { type: "pin"; pinned: boolean };
+
+function memoryKey(generation: string, item: Managed) {
+  return item.kind === "approved" ? `${generation}:approved:${item.id}:${item.sourceHash}` : `${generation}:auto:${item.rowid}:${item.sourceHash}`;
+}
 
 const guideKeys = ["kinds", "scope", "startup", "authority", "manage"] as const;
 const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
@@ -37,7 +42,7 @@ const ko = {
   empty: "저장된 스타일이 없습니다. ‘저장 규칙’에 등록한 말머리로 답변 방식을 요청해 보세요.",
   styleHint: "저장된 스타일을 수정하거나 삭제할 수 있습니다. 열린 대화는 에이전트를 다시 불러오면 변경 사항이 반영됩니다.",
   endingHint: "범위별 최신 말끝만 전달합니다. 프로젝트·워크스페이스 설정이 호스트보다 우선합니다. 열린 대화는 에이전트를 다시 불러오세요.",
-  latestEnding: "최신 말끝", oldEnding: "이전 말끝", restoreEnding: "다시 사용",
+  latestEnding: "최신 말끝", oldEnding: "이전 말끝", previousStyle: "이전 스타일", restoreStyle: "다시 사용",
   status: {
     connection: "연결 상태", connected: "연결됨", failed: "연결 오류", unset: "미설정", error: "오류", dbPath: "DB 경로",
     mismatch: (configured: string, connected: string) => `설정된 경로와 실제 연결된 경로가 다릅니다. 설정: ${configured} · 연결: ${connected}`,
@@ -74,7 +79,7 @@ const ko = {
   error: (detail: string) => `오류: ${detail}`,
   outcomes: {
     updated: "수정했습니다.",
-    restored: "선택한 표현을 최신 말끝으로 설정했습니다.",
+    restored: "선택한 스타일을 다시 사용합니다.",
     updatedUnpinned: "수정했습니다. 고정 조건을 벗어나 고정이 해제되었습니다.",
     deleted: "삭제했습니다.",
     created: "기억을 추가했습니다.",
@@ -105,7 +110,7 @@ const en: typeof ko = {
   empty: "No styles saved yet. Start a request with a phrase from Rules to set a response style.",
   styleHint: "You can edit or delete saved styles here. Reload an open agent to pick up changes.",
   endingHint: "Only the latest ending is sent. Project or workspace endings take priority over host defaults. Reload an open agent to pick up changes.",
-  latestEnding: "Latest ending", oldEnding: "Previous ending", restoreEnding: "Use again",
+  latestEnding: "Latest ending", oldEnding: "Previous ending", previousStyle: "Previous style", restoreStyle: "Use again",
   status: {
     connection: "Connection", connected: "Connected", failed: "Connection error", unset: "Not configured", error: "Error", dbPath: "Database path",
     mismatch: (configured: string, connected: string) => `The configured path differs from the connected path. Configured: ${configured} · Connected: ${connected}`,
@@ -142,7 +147,7 @@ const en: typeof ko = {
   error: (detail: string) => `Error: ${detail}`,
   outcomes: {
     updated: "Updated.",
-    restored: "The selected ending is now the latest in this scope.",
+    restored: "The selected style is back in use.",
     updatedUnpinned: "Updated. It no longer qualifies for pinning, so it was unpinned.",
     deleted: "Deleted.",
     created: "Memory added.",
@@ -280,7 +285,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>();
   const [result, setResult] = useState<SearchResult>();
   const [listError, setListError] = useState<string>();
-  const [editing, setEditing] = useState<{ key: string; text: string }>();
+  const [editing, setEditing] = useState<{ key: string; text: string; overlap?: StyleOverlap; changed?: boolean }>();
   const [deleting, setDeleting] = useState<string>();
   const [notice, setNotice] = useState<Notice>();
   const [createScope, setCreateScope] = useState<ScopeKind>("host");
@@ -379,9 +384,17 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       let outcome: Outcome;
       if (action.type === "delete") outcome = (await remove(target)).status;
       else if (action.type === "edit") {
-        const edited = await edit({ ...target, text: action.text });
+        const edited = await edit(target.kind === "auto"
+          ? { ...target, text: action.text, overlapToken: action.overlapToken }
+          : { ...target, text: action.text });
+        if (edited.status === "overlap") {
+          if (!edited.overlap) { setNotice({ kind: "outcome", status: "conflict" }); reload(); return; }
+          setDeleting(undefined);
+          setEditing({ key: memoryKey(generation, item), text: action.text, overlap: edited.overlap, changed: Boolean(action.overlapToken) });
+          return;
+        }
         outcome = edited.unpinned ? "updatedUnpinned" : edited.status;
-        if (outcome === "updated" && item.kind === "auto" && item.latestEnding === false && action.text === item.text) outcome = "restored";
+        if (outcome === "updated" && item.kind === "auto" && action.text === item.text) outcome = "restored";
       } else {
         if (target.kind !== "approved") return;
         outcome = (await pin({ ...target, pinned: action.pinned })).status;
@@ -512,7 +525,18 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </Text>}
       </SettingRow>
       {result?.memories.map((item) => {
-        const key = item.kind === "approved" ? `${result.generation}:approved:${item.id}:${item.sourceHash}` : `${result.generation}:auto:${item.rowid}:${item.sourceHash}`;
+        const key = memoryKey(result.generation, item);
+        if (item.kind === "auto" && editing?.key === key && editing.overlap) {
+          const { text, overlap, changed } = editing;
+          return <SettingRow key={key} theme={theme} compact={compact}>
+            <Row><Badge theme={theme} singleLine label={scopeLabel(item.scope)} /></Row>
+            <StyleComparison theme={theme} language={language} compact={compact} busy={busy}
+              overlap={overlap} changed={changed} text={text} scope={item.scope.kind}
+              onKeep={() => { setEditing(undefined); setNotice(undefined); }}
+              onUse={() => void change(item, { type: "edit", text, overlapToken: overlap.token })}
+              editLabel={t.buttons.edit} onEdit={() => setEditing({ key, text })} />
+          </SettingRow>;
+        }
         const draft = editing?.key === key ? editing.text : undefined;
         const pinned = item.kind === "approved" && item.pinned;
         return <SettingRow key={key} theme={theme} compact={compact}>
@@ -521,6 +545,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             {item.kind === "auto" && <Badge theme={theme} label={named(t.categories, item.category)} />}
             {item.kind === "auto" && item.latestEnding !== undefined &&
               <Badge theme={theme} tone={item.latestEnding ? "accent" : undefined} label={item.latestEnding ? t.latestEnding : t.oldEnding} />}
+            {item.kind === "auto" && item.previousStyle && <Badge theme={theme} label={t.previousStyle} />}
             {pinned && <Badge theme={theme} tone="accent" label={t.badges.pinned} />}
             {item.kind === "approved" && item.startup && <Badge theme={theme} label={t.badges.startup} />}
             {item.kind === "approved" && item.created && <Badge theme={theme} label={t.badges.created} />}
@@ -540,8 +565,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.confirmDelete} disabled={busy} onPress={() => void change(item, { type: "delete" })} />
               <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.cancel} disabled={busy} onPress={() => setDeleting(undefined)} />
             </> : <>
-              {item.kind === "auto" && item.latestEnding === false &&
-                <ActionButton theme={theme} size="sm" label={t.restoreEnding} disabled={busy} onPress={() => void change(item, { type: "edit", text: item.text })} />}
+              {item.kind === "auto" && (item.latestEnding === false || item.previousStyle) &&
+                <ActionButton theme={theme} size="sm" label={t.restoreStyle} disabled={busy} onPress={() => void change(item, { type: "edit", text: item.text })} />}
               <ActionButton theme={theme} variant="secondary" size="sm" label={t.buttons.edit} disabled={busy} onPress={() => { setDeleting(undefined); setEditing({ key, text: item.text }); }} />
               <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.remove} disabled={busy} onPress={() => { setEditing(undefined); setDeleting(key); }} />
               {pinned && <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.unpin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: false })} />}

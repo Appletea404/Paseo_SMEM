@@ -5,7 +5,7 @@ import { autoLearnInput, autoLookupInput, autoMemorySaved, defaultStyleRules, me
 import { session } from "./context.ts";
 import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
-import { endingLiteral, matchedTrigger, styleKey } from "./style.ts";
+import { endingLiteral, matchedTrigger, styleKey, styleRepeatKey } from "./style.ts";
 import { hasParent } from "../shared/agents.ts";
 
 type Paseo = Parameters<typeof session>[0];
@@ -151,7 +151,7 @@ export function repeatKey(text: string) {
 }
 
 export function repeatHash(hostId: string, text: string) {
-  const key = styleKey(text);
+  const key = styleRepeatKey(text);
   return createHash("sha256").update(JSON.stringify([hostId, key ? ["style", key] : repeatKey(text)])).digest("hex");
 }
 
@@ -207,7 +207,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       await paseo.agents.ref(agentId).timeline.append({ type: "plugin", id: `${kind}:${id}`, kind, version, data: { suggestionId: id } });
       return { status: "suggested" };
     } catch {
-      memory.expireUnpublishedSuggestion(dbPath, id, now());
+      memory.expireUnpublishedSuggestion(dbPath, id, agentId, now());
       console.warn("[paseo-smem] memory suggestion card unavailable");
       return skipped("suggestion_unavailable");
     }
@@ -284,13 +284,16 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     } else if (mentionsCommand) return skipped("procedure_required");
     const scope = candidate.scope === "host" ? { kind: "host", id: context.serverId } : local;
     const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
-    const status = memory.saveAuto(context.serverId, scope, candidate.style ? "style" : kind, candidate.text, normalized(candidate.text), source);
-    if (status === "saved") await notice(candidate.text);
-    return { status };
+    const result = candidate.style
+      ? memory.learnStyle(suggestion(candidate.text), scope, source)
+      : { status: memory.saveAuto(context.serverId, scope, kind, candidate.text, normalized(candidate.text), source) };
+    if (result.status === "suggested") return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
+    if (result.status === "saved") await notice(candidate.text);
+    return { status: result.status };
   }
   const learn = defineAgentTool({
     name: "memory_auto_learn",
-    description: "Automatic learning runs on completed turns. Submit the exact current user directive with or without its trigger (e.g. 앞으로는). Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Check status and reason. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
+    description: "Automatic learning runs on completed turns. Submit the exact current user directive with or without its trigger (e.g. 앞으로는). Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Overlapping styles require a user choice in chat. Suggested or pending means the proposed change is awaiting confirmation. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
     input: autoLearnInput,
     async execute(input, { agent, paseo, signal }) { return { structuredContent: await learnFromInteraction(agent, paseo, signal, input) }; },
   });

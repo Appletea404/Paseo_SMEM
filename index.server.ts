@@ -139,7 +139,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
           }
         }
         if (supported && settings?.learn) {
-          instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
+          instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. No memory tool call is needed for automatic learning. When styles overlap, the saved style remains until the user chooses on the comparison card. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
           if (canAttach(automatic.learn.name)) {
             result.tools.push(automatic.learn);
             if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
@@ -167,7 +167,7 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     try {
       const status = await automatic.learnAfterTurn(agent, paseo, signal, turnId);
       if (status === "saved") console.info("[paseo-smem] saved an automatic memory from a completed turn");
-      if (status === "suggested") console.info("[paseo-smem] posted a repeated-request confirmation card");
+      if (status === "suggested") console.info("[paseo-smem] posted a memory confirmation card");
     } catch {
       console.warn("[paseo-smem] completed-turn memory learning unavailable");
     }
