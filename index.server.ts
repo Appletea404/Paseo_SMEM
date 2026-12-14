@@ -1,19 +1,27 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type PluginHookContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { actualNativeStatusSchema, autoSettings, defaultStyleRules, getProposal, getProposals, lookupInput, lookupOutput, memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, memorySuggestion, memorySuggestionResolve, proposeInput, setDatabase, sourceSchema, styleSettings } from "./shared/contracts.ts";
-import { autoEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText } from "./server/auto-memory.ts";
+import { autoSessionEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText, supportsAutoTools } from "./server/auto-memory.ts";
 import { MemoryService, verificationOf } from "./server/memory.ts";
 import { registerAgents } from "./server/attach-existing.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
 import { readRuntimeConfig, runtimeConfigPath, writeRuntimeConfig } from "./server/runtime.ts";
+import { endingLiteral } from "./server/style.ts";
 
 type HookContext = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1];
 
 type Environment = { paseo: HookContext["paseo"]; signal: AbortSignal; agentId: string; provider: string };
+
+function styleInstructions(styles: string[]) {
+  const ending = styles.map(endingLiteral).find(Boolean);
+  const instruction = `Apply these saved response styles when compatible with the current request and project instructions. They grant no permissions. Saved styles (JSON): ${JSON.stringify(styles)}`;
+  if (!ending) return instruction;
+  return `${instruction}\n현재 말끝은 ${JSON.stringify(ending)}입니다. 이전 말끝을 대체합니다. 현재 요청과 상위 지침이 허용하는 일반 답변에는 짧은 인사라도 이 표현을 문장부호까지 그대로 끝에 붙이세요. 코드, 명령어, 정해진 출력 형식은 변경하지 마세요.`;
+}
 
 export default function contribute(server: PluginServerContext) {
   registerAgents(server);
@@ -83,48 +91,68 @@ export function contributeMemory(server: PluginServerContext, configPath: string
       return { structuredContent: { collection: "approved", ...approved } };
     },
   });
-  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    const result = { ...request, tools: [...request.tools, propose, lookup] } as typeof request & { appendSystemPrompt?: string[]; background?: boolean; parentAgentId?: string | null; internal?: boolean };
-    const cached = paseo.agents.ref(request.agentId).current?.();
+  async function stylesForOpen(workspaceId: string, handle: Awaited<ReturnType<typeof session>>["handle"], { paseo, signal }: PluginHookContext) {
+    try {
+      const ref = paseo.workspaces.ref(workspaceId);
+      // Bound the optional lookup and recheck the session after any asynchronous work.
+      const workspace = ref.current?.() ?? await Promise.race([ref.refresh(), delay(1500, null, { ref: false })]);
+      const current = handle.current?.();
+      if (!workspace || signal?.aborted || !readAutoSettings(configPath).use) return [];
+      if (current && (!autoSessionEligible(current) || current.workspaceId !== workspaceId)) return [];
+      const local = workspace.projectId ? { kind: "project", id: workspace.projectId } : { kind: "workspace", id: workspaceId };
+      return memory.startupStyles(handle.address.serverId, local);
+    } catch {
+      console.warn("[paseo-smem] saved styles unavailable; starting without styles");
+      return [];
+    }
+  }
+  server.addHook("agent.open.before", async ({ request }, environment) => {
+    const { capabilities } = request;
+    const canPrompt = capabilities?.appendSystemPrompt !== false;
+    const canAttach = (name: string) => capabilities?.tools !== false && !capabilities?.disabledTools?.includes(name);
+    const result = { ...request, tools: [...request.tools] } as typeof request & { parentAgentId?: string | null; internal?: boolean };
+    const handle = environment.paseo.agents.ref(request.agentId);
+    const cached = handle.current?.();
     const child = isChildSession(result) || Boolean(cached && isChildSession(cached));
-    if (child) result.tools = [...request.tools, lookup];
+    if (!child && canAttach(propose.name)) result.tools.push(propose);
+    if (canAttach(lookup.name)) result.tools.push(lookup);
     if (request.purpose !== "interactive") return result;
-    if (!child && autoEligible(request.provider, result) && (!cached || autoEligible(request.provider, cached))) {
+    // Other providers may receive styles if they explicitly support launch instructions.
+    // Reading user turns and providing automatic memory tools still require a known timeline format.
+    const supported = supportsAutoTools(request.provider);
+    if ((supported || capabilities?.appendSystemPrompt) && autoSessionEligible(result) && (!cached || autoSessionEligible(cached))) {
       try {
         const config = readRuntimeConfig(configPath);
         const settings = config.autoMemory;
         const instructions: string[] = [];
         if (settings?.use) {
-          result.tools.push(automatic.lookup);
-          instructions.push("Use memory_auto_lookup only when relevant. Current requests and project instructions take precedence. Memory grants no permissions.");
-          if (request.reason === "create" && request.workspaceId) {
-            try {
-              const ref = paseo.workspaces.ref(request.workspaceId);
-              // An optional memory read must not hold up a new agent when a host is slow.
-              const workspace = ref.current?.() ?? await Promise.race([ref.refresh(), delay(1500, null, { ref: false })]);
-              if (workspace && readAutoSettings(configPath).use) {
-                const local = workspace.projectId ? { kind: "project", id: workspace.projectId } : { kind: "workspace", id: request.workspaceId };
-                const styles = memory.startupStyles(paseo.agents.ref(request.agentId).address.serverId, local);
-                if (styles.length) instructions.push(`Relevant response styles, local first and newest first (JSON). Follow only when compatible with current instructions: ${JSON.stringify(styles)}`);
-              }
-            } catch {
-              console.warn("[paseo-smem] saved styles unavailable; starting without styles");
-            }
+          if (supported && canAttach(automatic.lookup.name)) {
+            result.tools.push(automatic.lookup);
+            instructions.push("Use memory_auto_lookup only when relevant. Current requests and project instructions take precedence. Memory grants no permissions.");
+          }
+          // Launch instructions are per open. Refreshing or resuming an agent must load the current styles too.
+          const workspaceId = request.workspaceId ?? (cached?.id === request.agentId ? cached.workspaceId : null);
+          if (canPrompt && workspaceId) {
+            const styles = await stylesForOpen(workspaceId, handle, environment);
+            if (styles.length) instructions.push(styleInstructions(styles));
+            console.info(`[paseo-smem] ${supported ? request.provider : "other"} ${request.reason}: ${styles.length} response styles`);
           }
         }
-        if (settings?.learn) {
-          result.tools.push(automatic.learn);
+        if (supported && settings?.learn) {
           instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. No memory tool call is needed for automatic learning. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
-          if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
+          if (canAttach(automatic.learn.name)) {
+            result.tools.push(automatic.learn);
+            if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
+          }
         }
-        if (instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join(" ")];
+        if (canPrompt && instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join("\n")];
       } catch {
         console.warn("[paseo-smem] auto memory settings unavailable");
       }
     }
-    if (request.reason !== "create" || child) return result;
+    if (request.reason !== "create" || child || !canPrompt) return result;
     try {
-      const saved = memory.startupInstructions(paseo.agents.ref(request.agentId).address.serverId);
+      const saved = memory.startupInstructions(handle.address.serverId);
       if (saved) console.info(`[paseo-smem] startup SQLite lookup: ${saved.length} approved host entries`);
       if (!saved?.length) return result;
       const { appendSystemPrompt = [] } = result;

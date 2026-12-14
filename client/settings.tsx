@@ -21,13 +21,13 @@ type ScopeFilter = { kind: ScopeKind; id?: string } | undefined;
 type Target = { id: string; name: string };
 type Directory = { hosts: Target[]; projects: Target[]; workspaces: Target[] };
 type Outcome = z.output<typeof memoryEdit.output>["status"] | z.output<typeof memoryDelete.output>["status"] | z.output<typeof memoryPin.output>["status"]
-  | z.output<typeof memoryCreate.output>["status"] | "updatedUnpinned";
+  | z.output<typeof memoryCreate.output>["status"] | "updatedUnpinned" | "restored";
 type Notice = { kind: "outcome"; status: Outcome } | { kind: "error"; detail: string };
 type Action = { type: "edit"; text: string } | { type: "delete" } | { type: "pin"; pinned: boolean };
 
 const guideKeys = ["kinds", "scope", "startup", "authority", "manage"] as const;
 const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
-const successOutcomes = new Set<Outcome>(["updated", "deleted", "created", "pinned", "unpinned"]);
+const successOutcomes = new Set<Outcome>(["updated", "restored", "deleted", "created", "pinned", "unpinned"]);
 
 const ko = {
   sections: { title: "장기기억과 에이전트", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
@@ -35,7 +35,9 @@ const ko = {
   connect: "기억을 저장하려면 먼저 ‘DB·안내’에서 데이터베이스를 열어 주세요.",
   paused: "자동 학습이 꺼져 있습니다. 규칙을 적용하려면 위에서 자동 학습을 켜 주세요.",
   empty: "저장된 스타일이 없습니다. ‘저장 규칙’에 등록한 말머리로 답변 방식을 요청해 보세요.",
-  styleHint: "저장된 문구를 수정하거나 삭제할 수 있습니다. 이미 열린 대화에는 이전 문구가 남을 수 있습니다.",
+  styleHint: "저장된 스타일을 수정하거나 삭제할 수 있습니다. 열린 대화는 에이전트를 다시 불러오면 변경 사항이 반영됩니다.",
+  endingHint: "범위별 최신 말끝만 전달합니다. 프로젝트·워크스페이스 설정이 호스트보다 우선합니다. 열린 대화는 에이전트를 다시 불러오세요.",
+  latestEnding: "최신 말끝", oldEnding: "이전 말끝", restoreEnding: "다시 사용",
   status: {
     connection: "연결 상태", connected: "연결됨", failed: "연결 오류", unset: "미설정", error: "오류", dbPath: "DB 경로",
     mismatch: (configured: string, connected: string) => `설정된 경로와 실제 연결된 경로가 다릅니다. 설정: ${configured} · 연결: ${connected}`,
@@ -72,6 +74,7 @@ const ko = {
   error: (detail: string) => `오류: ${detail}`,
   outcomes: {
     updated: "수정했습니다.",
+    restored: "선택한 표현을 최신 말끝으로 설정했습니다.",
     updatedUnpinned: "수정했습니다. 고정 조건을 벗어나 고정이 해제되었습니다.",
     deleted: "삭제했습니다.",
     created: "기억을 추가했습니다.",
@@ -88,7 +91,7 @@ const ko = {
   guide: {
     kinds: { label: "기억 종류", text: "등록한 말머리 뒤에 짧은 지시를 한 줄로 적어 주세요. 반복 요청은 저장 규칙에서 횟수와 처리 방식을 선택할 수 있습니다. 횟수는 원문 없이 해시로 집계합니다. 질문·일회성 요청·민감한 정보는 자동 저장에서 제외합니다." },
     scope: { label: "범위", text: "기억은 호스트·프로젝트·워크스페이스 범위로 저장되며, 같은 DB와 범위를 쓰는 모든 사람과 세션이 함께 영향을 받습니다. 비밀번호나 토큰 같은 민감 정보는 입력하지 마세요. 직접 추가한 기억은 자동으로 걸러지지 않습니다." },
-    startup: { label: "새 대화", text: "자동 재사용을 켜면 새 대화에 프로젝트 또는 워크스페이스와 이 호스트의 스타일을 최대 5개 전달합니다. 승인 기억은 호스트 고정 항목을 우선하고, 고정 항목이 없으면 대화에서 승인한 최근 호스트 기억 중 800자 이하를 최대 5개 전달합니다. 하위 세션에는 자동 전달하지 않습니다." },
+    startup: { label: "대화 시작과 재개", text: "자동 재사용을 켜면 대화를 시작하거나 에이전트를 다시 불러올 때 프로젝트 또는 워크스페이스와 호스트의 스타일을 최대 5개 전달합니다. 제공자를 바꿔도 시작 지시문을 지원하면 같은 스타일을 받습니다. 승인 기억은 새 대화에만 전달하며, 호스트 고정 항목을 우선합니다. 고정 항목이 없으면 대화에서 승인한 최근 호스트 기억 중 800자 이하를 최대 5개 전달합니다. 하위 세션에는 자동 전달하지 않습니다." },
     authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
     manage: { label: "관리", text: "승인 기억의 추가·고정과 모든 기억의 수정·삭제는 이 화면에서 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 반복 요청 확인 카드는 대화창에서 문구를 고쳐 자동 기억으로 저장하거나 건너뛰거나 다시 묻지 않게 할 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
   },
@@ -100,7 +103,9 @@ const en: typeof ko = {
   connect: "Open a database in Setup & help to save memories.",
   paused: "Learning is off. Turn it on above to use these rules.",
   empty: "No styles saved yet. Start a request with a phrase from Rules to set a response style.",
-  styleHint: "Edit or delete saved styles here. Open conversations may retain the previous wording.",
+  styleHint: "You can edit or delete saved styles here. Reload an open agent to pick up changes.",
+  endingHint: "Only the latest ending is sent. Project or workspace endings take priority over host defaults. Reload an open agent to pick up changes.",
+  latestEnding: "Latest ending", oldEnding: "Previous ending", restoreEnding: "Use again",
   status: {
     connection: "Connection", connected: "Connected", failed: "Connection error", unset: "Not configured", error: "Error", dbPath: "Database path",
     mismatch: (configured: string, connected: string) => `The configured path differs from the connected path. Configured: ${configured} · Connected: ${connected}`,
@@ -137,6 +142,7 @@ const en: typeof ko = {
   error: (detail: string) => `Error: ${detail}`,
   outcomes: {
     updated: "Updated.",
+    restored: "The selected ending is now the latest in this scope.",
     updatedUnpinned: "Updated. It no longer qualifies for pinning, so it was unpinned.",
     deleted: "Deleted.",
     created: "Memory added.",
@@ -153,7 +159,7 @@ const en: typeof ko = {
   guide: {
     kinds: { label: "Kinds", text: "Use a single line with a registered phrase to set a preference. Choose the threshold and action for repeated requests under Rules. Repetitions are counted by hash. Questions, one-off requests and sensitive information are excluded from automatic saving." },
     scope: { label: "Scope", text: "Memories are stored for a host, project or workspace, and everyone and every session using the same DB and scope is affected. Do not enter sensitive information such as passwords or tokens; memories added here are not filtered automatically." },
-    startup: { label: "New conversations", text: "Reuse sends up to five styles for this project or workspace and host. Approved memories are handled separately. Up to five pinned host memories are sent, or in their absence, up to five recent conversation-approved host memories of 800 characters or fewer. Child sessions receive neither automatically." },
+    startup: { label: "Starting and resuming", text: "Reuse sends up to five project or workspace and host styles when you start or reopen a conversation. Providers that support launch instructions receive the same styles. Only new conversations receive approved memories. They get up to five pinned host memories or, if none are pinned, up to five recent conversation-approved host memories of 800 characters or fewer. Child sessions receive neither automatically." },
     authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },
     manage: { label: "Managing", text: "Adding and pinning approved memories and editing or deleting any memory happen on this screen, and anyone with access to it can change shared memories. Repeated-request confirmation cards in the conversation let you edit the wording and save it as an automatic memory, skip it or stop being asked. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
   },
@@ -375,6 +381,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       else if (action.type === "edit") {
         const edited = await edit({ ...target, text: action.text });
         outcome = edited.unpinned ? "updatedUnpinned" : edited.status;
+        if (outcome === "updated" && item.kind === "auto" && item.latestEnding === false && action.text === item.text) outcome = "restored";
       } else {
         if (target.kind !== "approved") return;
         outcome = (await pin({ ...target, pinned: action.pinned })).status;
@@ -498,9 +505,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         {listError && <Banner theme={theme} tone="danger" text={t.listFailed(listError)} />}
         {!result && !listError && <Text style={{ color: muted, fontSize: 13 }}>{t.listLoading}</Text>}
         {result && <Text style={{ color: muted, fontSize: 13 }}>{t.summary(result.total, result.memories.length, result.truncated)}</Text>}
-        {kind === "style" && result && <Text style={{ color: muted, fontSize: font(theme, "sm") }}>
-          {!result.total && !applied && !scopeFilter ? t.empty : t.styleHint}
-        </Text>}
+        {result?.memories.some((item) => item.kind === "auto" && item.latestEnding !== undefined)
+          ? <Text style={{ color: muted, fontSize: font(theme, "sm") }}>{t.endingHint}</Text>
+          : kind === "style" && result && <Text style={{ color: muted, fontSize: font(theme, "sm") }}>
+            {!result.total && !applied && !scopeFilter ? t.empty : t.styleHint}
+          </Text>}
       </SettingRow>
       {result?.memories.map((item) => {
         const key = item.kind === "approved" ? `${result.generation}:approved:${item.id}:${item.sourceHash}` : `${result.generation}:auto:${item.rowid}:${item.sourceHash}`;
@@ -510,6 +519,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <Row>
             <Badge theme={theme} singleLine label={scopeLabel(item.scope)} />
             {item.kind === "auto" && <Badge theme={theme} label={named(t.categories, item.category)} />}
+            {item.kind === "auto" && item.latestEnding !== undefined &&
+              <Badge theme={theme} tone={item.latestEnding ? "accent" : undefined} label={item.latestEnding ? t.latestEnding : t.oldEnding} />}
             {pinned && <Badge theme={theme} tone="accent" label={t.badges.pinned} />}
             {item.kind === "approved" && item.startup && <Badge theme={theme} label={t.badges.startup} />}
             {item.kind === "approved" && item.created && <Badge theme={theme} label={t.badges.created} />}
@@ -529,6 +540,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.confirmDelete} disabled={busy} onPress={() => void change(item, { type: "delete" })} />
               <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.cancel} disabled={busy} onPress={() => setDeleting(undefined)} />
             </> : <>
+              {item.kind === "auto" && item.latestEnding === false &&
+                <ActionButton theme={theme} size="sm" label={t.restoreEnding} disabled={busy} onPress={() => void change(item, { type: "edit", text: item.text })} />}
               <ActionButton theme={theme} variant="secondary" size="sm" label={t.buttons.edit} disabled={busy} onPress={() => { setDeleting(undefined); setEditing({ key, text: item.text }); }} />
               <ActionButton theme={theme} variant="danger" size="sm" label={t.buttons.remove} disabled={busy} onPress={() => { setEditing(undefined); setDeleting(key); }} />
               {pinned && <ActionButton theme={theme} variant="subtle" size="sm" label={t.buttons.unpin} disabled={busy} onPress={() => void change(item, { type: "pin", pinned: false })} />}

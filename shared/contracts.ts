@@ -70,7 +70,7 @@ export const memoryStatus = defineRpc({
 const memoryKindSchema = z.enum(["approved", "auto", "style"]);
 export const managedMemorySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("approved"), id: z.string(), text: z.string(), scope: viewScopeSchema, category: z.null(), startup: z.boolean(), edited: z.boolean(), sourceHash: z.string(), pinned: z.boolean(), pinnable: z.boolean(), created: z.boolean() }),
-  z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), sourceHash: z.string() }),
+  z.object({ kind: z.literal("auto"), rowid: z.number().int(), hostId: z.string(), scope: viewScopeSchema, text: z.string(), category: z.string(), startup: z.literal(false), edited: z.boolean(), latestEnding: z.boolean().optional(), sourceHash: z.string() }),
 ]);
 export const memorySearch = defineRpc({
   name: "memory.search",

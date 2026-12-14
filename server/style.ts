@@ -15,22 +15,24 @@ const modifiers = new Map<string, string>([
 const terms = [...modifiers.keys()].sort((a, b) => b.length - a.length);
 
 // Only treat punctuation as part of a literal inside a complete request to append an ending.
-function endingKey(plain: string) {
-  const frame = plain.match(/^(?:(?:매|모든) *)?(말|문장|답변|응답|대답) *끝(?:에|마다) *(.{1,48}?) *붙여 *(?:봐요?|보세요|줘요?|주세요|주십시오)?$/u);
+export function endingLiteral(text: string) {
+  const plain = text.trim().replace(/[.!。！~…]+$/u, "").trim();
+  if (!plain || plain.length > 120 || /[\p{C}\p{Zl}\p{Zp}]/u.test(plain)) return;
+  const frame = plain.match(/^(?:(?:매|모든) *)?(?:말|문장|답변|응답|대답) *(?:끝|마지막)(?:에|마다) *(.{1,64}?) *(?:덧?붙여|추가해|넣어) *(?:봐요?|보세요|줘요?|주세요|주십시오)?$/u);
   if (!frame) return;
-  const phrase = frame[2]!.replace(/ *(?:이?라고|(?:(?:이?란|이?라는) *(?:어미|표현|말|문구))? *(?:을|를)?)$/u, "");
+  const phrase = frame[1]!.replace(/ *(?:이?라고|(?:(?:이?란|이?라는) *(?:어미|단어|표현|말|문구|낱말))? *(?:을|를)?)$/u, "");
   const quoted = phrase.match(/^(?:‘(.+)’|“(.+)”|'(.+)'|"(.+)")$/u);
   const literal = quoted?.slice(1).find(Boolean) ?? phrase;
   if ((!quoted && literal.includes(" ")) || literal.length > 24 ||
-    !/^[~-]?[\p{L}\p{N}]+(?: [\p{L}\p{N}]+){0,3}[?!.~]{0,3}$/u.test(literal)) return;
-  return `${frame[1]}끝 ${literal}`;
+    !/^[~-]?[\p{L}\p{N}]+(?: [\p{L}\p{N}]+){0,3}[?!.~]{0,3}$/u.test(literal.normalize("NFKC"))) return;
+  return literal;
 }
 
 export function styleKey(text: string) {
   const plain = text.normalize("NFKC").trim().replace(/[.!。~…]+$/u, "").trim().toLowerCase();
   if (!plain || plain.length > 120 || /[\p{C}\p{Zl}\p{Zp}]/u.test(plain)) return;
-  const ending = endingKey(plain);
-  if (ending) return ending;
+  const ending = endingLiteral(plain);
+  if (ending) return `말끝 ${ending}`;
   const english = plain.match(/^(?:please )?(?:answer|reply|respond|write) (briefly|concisely|politely|in (?:korean|english|markdown)|in a table)(?:,? please)?$/);
   if (english) return english[1] === "concisely" ? "briefly" : english[1];
 

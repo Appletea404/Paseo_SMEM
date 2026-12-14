@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
-import { defaultStyleRules, styleSettings, type StyleRules } from "../shared/contracts.ts";
+import { defaultStyleRules, memoryEdit, memorySearch, styleSettings, type StyleRules } from "../shared/contracts.ts";
 
 const scratch = tmpdir();
 const preference = "Include the exact failing test name in failure reports.";
@@ -103,6 +103,201 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
 
 const ending = "말끝에 일지도? 란 어미를 붙여봐";
 const directiveWithEnding = `앞으로는 ${ending}`;
+const newEnding = "말끝에 레후 란 단어 붙여봐";
+const capabilities = { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false };
+
+test("a provider switch picks up the exact current ending on every interactive open without calling a tool", async (t) => {
+  const f = await fixture(t);
+  f.agent.provider = f.request.provider = "antigravity";
+  await f.complete(directiveWithEnding, "first");
+  await f.complete(`앞으로 ${newEnding}`, "change");
+  for (const provider of ["codex", "claude", "omp", "antigravity"]) {
+    const next = interaction(provider);
+    next.agent.id = next.handle.id = next.page.agentId = next.request.agentId = "next";
+    for (const reason of ["create", "resume", "refresh", "import"]) {
+      const request = { ...next.request, capabilities, reason };
+      const opened = await f.hooks["agent.open.before"]!({ request }, next.environment);
+      const prompt = opened.appendSystemPrompt.join("\n");
+      assert.equal(opened.appendSystemPrompt[0], "existing instructions");
+      assert.ok(prompt.includes(newEnding), `${provider} ${reason}`);
+      assert.match(prompt, /"레후"/);
+      assert.doesNotMatch(prompt, /일지도/);
+      assert.ok(opened.tools.some((tool: AgentToolDefinition) => tool.name === "memory_auto_lookup"));
+    }
+    assert.deepEqual(next.request.appendSystemPrompt, ["existing instructions"]);
+  }
+});
+
+test("style delivery follows provider capabilities, session opt-outs and the reuse setting", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "style");
+  const open = (changes: object, caps: object = {}) => f.hooks["agent.open.before"]!({
+    request: { ...f.request, reason: "resume", ...changes, capabilities: { ...capabilities, ...caps } },
+  }, f.environment);
+  const names = (opened: { tools: AgentToolDefinition[] }) => opened.tools.map((tool) => tool.name);
+  const promptOnly = await open({ workspaceId: null }, { tools: false });
+  assert.match(promptOnly.appendSystemPrompt.join("\n"), /"일지도\?"/);
+  assert.deepEqual(names(promptOnly), []);
+  assert.doesNotMatch(promptOnly.appendSystemPrompt.join("\n"), /memory_auto_learn|memory_auto_lookup/);
+  const toolOnly = await open({}, { appendSystemPrompt: false });
+  assert.deepEqual(toolOnly.appendSystemPrompt, ["existing instructions"]);
+  assert.ok(names(toolOnly).includes("memory_auto_lookup"));
+  const restricted = await open({}, { disabledTools: ["memory_auto_lookup", "memory_auto_learn"] });
+  assert.deepEqual(names(restricted), approvals);
+  assert.doesNotMatch(restricted.appendSystemPrompt.join("\n"), /memory_auto_learn|memory_auto_lookup/);
+  assert.match(restricted.appendSystemPrompt.join("\n"), /일지도/);
+  const other = await open({ provider: "another-provider" });
+  assert.deepEqual(names(other), approvals);
+  assert.match(other.appendSystemPrompt.join("\n"), /일지도/);
+  for (const excluded of [{ purpose: "history" }, { parentAgentId: "child" }, { background: true }, { internal: true },
+    { labels: { "smem-auto": "off" } }, { labels: { "paseo.schedule-run": "run" } }]) {
+    assert.deepEqual((await open(excluded)).appendSystemPrompt, ["existing instructions"]);
+    assert.deepEqual((await open({ provider: "another-provider", ...excluded })).appendSystemPrompt, ["existing instructions"]);
+  }
+  f.handlers["memory.auto-settings"]!({ use: false });
+  assert.doesNotMatch((await open({})).appendSystemPrompt.join("\n"), /일지도/);
+  assert.deepEqual((await open({ provider: "another-provider" })).appendSystemPrompt, ["existing instructions"]);
+});
+
+test("an open that loses its workspace or reuse permission while loading does not expose styles", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "style");
+  const request = { ...f.request, capabilities, reason: "refresh" };
+  for (const action of ["move", "opt-out", "disabled", "error"]) {
+    f.agent.workspaceId = request.workspaceId;
+    f.agent.labels = {};
+    f.handlers["memory.auto-settings"]!({ use: true });
+    f.environment.paseo.workspaces.ref = () => ({ refresh: async () => {
+      if (action === "move") f.agent.workspaceId = "different";
+      if (action === "opt-out") f.agent.labels = { "smem-auto": "off" };
+      if (action === "disabled") f.handlers["memory.auto-settings"]!({ use: false });
+      if (action === "error") throw new Error("Workspace unavailable");
+      return f.workspace;
+    } });
+    const opened = await f.hooks["agent.open.before"]!({ request }, f.environment);
+    assert.doesNotMatch(opened.appendSystemPrompt.join("\n"), /일지도/, action);
+    assert.equal(opened.appendSystemPrompt[0], "existing instructions");
+  }
+});
+
+test("the most recent ending wins, including when the user switches back to a previous ending", async (t) => {
+  const f = await fixture(t);
+  const prompt = async () => (await f.open()).appendSystemPrompt.join("\n");
+  await f.complete("앞으로는 말끝에 일지도? 란 말을 붙여줘", "first");
+  await f.complete("앞으로 존댓말로", "tone");
+  await f.complete(`앞으로 ${newEnding}`, "change");
+  assert.equal(f.list().total, 3);
+  assert.match(await prompt(), /레후/);
+  assert.match(await prompt(), /존댓말/);
+  assert.doesNotMatch(await prompt(), /일지도/);
+  f.agent.activeTurn = { turnId: "check" };
+  f.setUser("말끝 설정 확인");
+  assert.deepEqual((await f.lookup("말끝")).map((row) => row.text), [newEnding]);
+  assert.deepEqual(await f.lookup("일지도"), []);
+  await f.complete("앞으로 말 끝에 '레후'라는 단어를 붙여 주세요.", "same");
+  assert.equal(f.notices.length, 3);
+  await f.complete(directiveWithEnding, "restore");
+  assert.match(await prompt(), /일지도\?/);
+  assert.doesNotMatch(await prompt(), /레후/);
+  assert.equal(f.list().total, 3);
+  assert.equal(f.notices.length, 4);
+});
+
+test("the legacy preference is picked up without rewriting the original database rows", async (t) => {
+  const f = await fixture(t);
+  const db = new DatabaseSync(f.databasePath);
+  try {
+    const insert = db.prepare("INSERT INTO auto_memories VALUES ('host-a', 'project', 'project-a', ?, ?, ?, 'legacy')");
+    insert.run("style", ending, ending);
+    insert.run("preference", newEnding, newEnding);
+    const before = db.prepare("SELECT rowid, * FROM auto_memories").all();
+    const prompt = (await f.open()).appendSystemPrompt.join("\n");
+    assert.match(prompt, /레후/);
+    assert.doesNotMatch(prompt, /일지도/);
+    assert.equal(f.list().total, 2);
+    assert.equal((await f.lookup("레후"))[0]?.text, newEnding);
+    assert.deepEqual(await f.lookup("일지도"), []);
+    assert.deepEqual(db.prepare("SELECT rowid, * FROM auto_memories").all(), before);
+  } finally { db.close(); }
+});
+
+test("the style list can restore a filtered-out earlier ending and deletion falls back to the remaining one", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "first");
+  await f.complete(`앞으로 ${newEnding}`, "second");
+  function find(query: string, latest: boolean) {
+    const result = memorySearch.output.parse(f.handlers["memory.search"]!({ kind: "style", query, limit: 1 }));
+    const item = result.memories[0];
+    assert.ok(item?.kind === "auto");
+    assert.equal(item.latestEnding, latest);
+    assert.equal(item.edited, false);
+    return { kind: "auto", generation: result.generation, rowid: item.rowid, hostId: item.hostId,
+      scope: item.scope, expectedText: item.text, expectedSourceHash: item.sourceHash };
+  }
+  find("레후", true);
+  const previous = find("일지도", false);
+  const restore = memoryEdit.input.parse({ ...previous, text: previous.expectedText });
+  assert.deepEqual(f.handlers["memory.edit"]!(restore), { status: "updated" });
+  assert.deepEqual(f.handlers["memory.edit"]!(restore), { status: "not_found" });
+  f.handlers["memory.database"]!({ path: f.databasePath });
+  const current = find("일지도", true);
+  find("레후", false);
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /일지도\?/);
+  assert.deepEqual(f.handlers["memory.delete"]!(current), { status: "deleted" });
+  find("레후", true);
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+});
+
+test("a replay of an earlier save cannot revert a later ending, but fresh repeated requests can", async (t) => {
+  const f = await fixture(t);
+  f.rules({ threshold: 2 });
+  await f.complete(directiveWithEnding, "first");
+  await f.complete(`앞으로 ${newEnding}`, "second");
+  await f.complete(directiveWithEnding, "first");
+  assert.equal(f.notices.length, 2);
+  await f.complete(ending, "again-1");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /레후/);
+  await f.complete("문장 끝에 ‘일지도?’라는 단어를 붙여 주세요", "again-2");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /일지도\?/);
+  assert.equal(f.list().total, 2);
+  assert.equal(f.notices.length, 3);
+});
+
+test("an explicit local ending overrides even a newer host default without changing another project", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "local");
+  await f.complete(`앞으로 모든 프로젝트에서 ${newEnding}`, "common");
+  const prompt = async () => (await f.open()).appendSystemPrompt.join("\n");
+  assert.match(await prompt(), /일지도\?/);
+  assert.doesNotMatch(await prompt(), /레후/);
+  f.workspace.projectId = "project-b";
+  assert.doesNotMatch(await prompt(), /일지도/);
+  assert.match(await prompt(), /레후/);
+  f.handle.address.serverId = "host-b";
+  assert.doesNotMatch(await prompt(), /일지도|레후/);
+});
+
+test("the current ending keeps one of the five style slots after other styles are saved", async (t) => {
+  const f = await fixture(t);
+  await f.complete(directiveWithEnding, "first");
+  await f.complete(`앞으로 ${newEnding}`, "change");
+  const other = ["친절하게", "한국어로", "존댓말로", "간결하게", "결론부터", "표로"];
+  for (const text of other) await f.complete(`앞으로 ${text}`, text);
+  const prompt = (await f.open()).appendSystemPrompt.join("\n");
+  assert.match(prompt, /"레후"/);
+  assert.doesNotMatch(prompt, /일지도/);
+  assert.deepEqual(other.filter((text) => prompt.includes(text)), other.slice(-4));
+});
+
+test("a short retry preface followed by a configured trigger can introduce an ending, but examples cannot", async (t) => {
+  const f = await fixture(t);
+  await f.complete("다시 해보자, 앞으로는 말끝에 일지도? 란말을 붙여", "again");
+  await f.complete("예시, 앞으로는 말끝에 레후 란 단어 붙여봐", "sample");
+  await f.complete("다시 해보자, 앞으로는 말끝에 다른 단어를 붙일까요?", "question");
+  await f.complete("다시 해보자, 앞으로는 다른 업무를 맡아줘", "task");
+  assert.equal(f.list("auto").total, 1);
+  assert.deepEqual(f.notices.map((entry) => entry.data), [{ text: "말끝에 일지도? 란말을 붙여" }]);
+});
 
 test("a literal question mark in an ending is stored automatically, searchable and reused once", async (t) => {
   const f = await fixture(t);

@@ -5,7 +5,7 @@ import { autoLearnInput, autoLookupInput, autoMemorySaved, defaultStyleRules, me
 import { session } from "./context.ts";
 import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
-import { matchedTrigger, styleKey } from "./style.ts";
+import { endingLiteral, matchedTrigger, styleKey } from "./style.ts";
 import { hasParent } from "../shared/agents.ts";
 
 type Paseo = Parameters<typeof session>[0];
@@ -19,11 +19,18 @@ export function isChildSession(session: SessionMetadata) {
   return hasParent(session);
 }
 
-export function autoEligible(provider: string, session: SessionMetadata) {
+export function autoSessionEligible(session: SessionMetadata) {
   const { labels = {} } = session;
-  return (provider === "claude" || provider === "codex" || provider === "omp" || provider === "antigravity") &&
-    !session.background && !session.internal && !isChildSession(session) &&
+  return !session.background && !session.internal && !isChildSession(session) &&
     labels["smem-auto"] !== "off" && !labels["paseo.schedule-id"] && !labels["paseo.schedule-run"];
+}
+
+export function supportsAutoTools(provider: string) {
+  return provider === "claude" || provider === "codex" || provider === "omp" || provider === "antigravity";
+}
+
+export function autoEligible(provider: string, session: SessionMetadata) {
+  return supportsAutoTools(provider) && autoSessionEligible(session);
 }
 
 export function readAutoSettings(path: string) {
@@ -83,7 +90,8 @@ export function safeText(text: string) {
 
 function directive(raw: string, rules: StyleRules) {
   if (!safeText(raw)) return;
-  const value = raw.trim();
+  const original = raw.trim();
+  const value = original.replace(/^다시 *해 *(?:보자|볼게요|봅시다)[,，:：] +/u, "");
   const trigger = matchedTrigger(value, rules.triggers);
   const remaining = trigger ? value.slice(trigger.length).replace(/^[\s,:，：]+/, "") : value;
   const host = remaining.match(/^(?:(?:from now on|going forward),?\s+)?(?:for|across) all (?:projects|workspaces|tasks|work)[, ]+|^모든\s*(?:프로젝트|작업|워크스페이스)(?:에서|에)[\s,:，：]+/i);
@@ -95,6 +103,7 @@ function directive(raw: string, rules: StyleRules) {
   if (!text || text.length > 240 || !safeText(text)) return;
   if (trigger && /^(?:\d+\s*(?:년|개월|주|일|시간|분)|며칠|얼마나|언제|어떻게|무엇|뭘|할\s*일|해야\s*할\s*일|예정된|남은\s*일정)/.test(text)) return;
   const style = styleKey(text);
+  if (value !== original && (!trigger || !endingLiteral(text))) return;
   if (!style && (text.length < 8 || /[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text))) return;
   return { scope, text, style };
 }

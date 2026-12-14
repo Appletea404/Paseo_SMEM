@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { candidateSchema, proposalSchema } from "../shared/contracts.ts";
 import { normalized, repeatKey, safeText } from "./auto-memory.ts";
-import { styleKey } from "./style.ts";
+import { endingLiteral, styleKey } from "./style.ts";
 import { sameContext, scopeId } from "./context.ts";
 import type { z } from "zod";
 
@@ -30,6 +30,22 @@ const editedOriginal = `CASE WHEN json_valid(source) THEN CASE WHEN json_extract
 const autoRow = "rowid = ? AND host_id = ? AND scope_kind = ? AND scope_id = ?";
 // Recognize styles stored as preferences by earlier versions without rewriting the database.
 const styleRow = "(kind = 'style' OR (kind = 'preference' AND smem_style(text) IS NOT NULL))";
+const endingRow = "(kind IN ('style','preference') AND smem_ending(text) = 1)";
+// Select the current ending before filtering by search text or limiting results.
+// A project/workspace setting overrides a host-wide default, even if the latter is newer.
+const activeAuto = `WITH scoped AS NOT MATERIALIZED (
+    SELECT rowid, * FROM auto_memories WHERE host_id = ?
+    AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))
+  ), active AS (
+    SELECT * FROM scoped WHERE NOT ${endingRow} OR rowid = (
+      SELECT rowid FROM scoped WHERE ${endingRow} ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 1
+    )
+  )`;
+
+function latestEnding(db: DatabaseSync, host: string, scope: { kind: string; id: string }) {
+  return db.prepare(`SELECT rowid, text FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
+    AND ${endingRow} ORDER BY rowid DESC LIMIT 1`).get(host, scope.kind, scope.id);
+}
 
 function ftsIndex(table: string, column: string) {
   const fts = `${table}_fts`;
@@ -94,7 +110,12 @@ function sweepSuggestions(db: DatabaseSync, now: number) {
 }
 
 function isSuppressed(db: DatabaseSync, { hostId, local, hash, text, normalizedText, now }: SuggestionCandidate) {
-  if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND normalized = ?
+  const key = styleKey(text);
+  if (key) {
+    // A superseded ending must not prevent a new series of requests for it.
+    if (db.prepare(`${activeAuto} SELECT 1 FROM active WHERE kind IN ('style','preference') AND smem_style(text) = ? LIMIT 1`)
+      .get(hostId, local.kind, local.id, hostId, key)) return true;
+  } else if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND normalized = ?
     AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))`).get(hostId, normalizedText, local.kind, local.id, hostId)) return true;
   // Existing dismissed and muted cards used the literal wording before style matching.
   const legacy = sourceHash(JSON.stringify([hostId, repeatKey(text)]));
@@ -106,8 +127,19 @@ function isSuppressed(db: DatabaseSync, { hostId, local, hash, text, normalizedT
 
 function sameStyle(db: DatabaseSync, host: string, scope: { kind: string; id: string }, text: string, except?: number) {
   const key = styleKey(text);
-  return key && db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
-    AND rowid <> ? AND kind IN ('style','preference') AND smem_style(text) = ?`).get(host, scope.kind, scope.id, except ?? 0, key);
+  return key && db.prepare(`SELECT rowid, source FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
+    AND rowid <> ? AND kind IN ('style','preference') AND smem_style(text) = ?
+    ORDER BY (normalized = ?) DESC, rowid DESC LIMIT 1`).get(host, scope.kind, scope.id, except ?? 0, key, normalized(text));
+}
+
+// The tool and the completed-turn hook may deliver the same request on either side of a later change.
+function sourceTurn(source: SQLOutputValue | undefined) {
+  try {
+    let data = JSON.parse(String(source));
+    if (data?.verification === "settings-edit") data = JSON.parse(data.original);
+    const turn = data?.refs?.[0]?.turnId ?? data?.turnId;
+    if (data?.agentId && turn) return JSON.stringify([data.agentId, turn]);
+  } catch { /* Older memories may have plain-text sources. */ }
 }
 
 function insertSuggestion(db: DatabaseSync, origin: "repeat" | "agent", occurrences: number, { hostId, local, hash, text, agentId, turnId, now }: SuggestionCandidate) {
@@ -141,6 +173,8 @@ export class MemoryService {
     try {
       db.function("smem_lower", { deterministic: true }, (value) => typeof value === "string" ? foldCase(value) : null);
       db.function("smem_style", { deterministic: true }, (value) => typeof value === "string" ? styleKey(value) ?? null : null);
+      db.function("smem_ending", { deterministic: true }, (value) =>
+        typeof value === "string" && endingLiteral(value) && safeText(value) ? 1 : 0);
       db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -257,25 +291,38 @@ export class MemoryService {
   }
   saveAuto(hostId: string, scope: { kind: string; id: string }, kind: string, text: string, normalized: string, source: string): "saved" | "duplicate" | "unavailable" {
     if (!this.db) return "unavailable";
-    if (kind === "style" && sameStyle(this.db, hostId, scope, text)) return "duplicate";
-    const result = this.db.prepare(`INSERT INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (host_id, scope_kind, scope_id, normalized) DO NOTHING`)
-      .run(hostId, scope.kind, scope.id, kind, text, normalized, source);
-    return result.changes ? "saved" : "duplicate";
+    const write = (db: DatabaseSync) => {
+      const match = kind === "style" && sameStyle(db, hostId, scope, text);
+      if (match) {
+        if (!endingLiteral(text)) return "duplicate" as const;
+        const latest = latestEnding(db, hostId, scope);
+        if (latest && styleKey(String(latest.text)) === styleKey(text)) return "duplicate" as const;
+        const turn = sourceTurn(source);
+        if (turn && turn === sourceTurn(match.source)) return "duplicate" as const;
+        // A → B → A reactivates the old row without creating a second copy of A.
+        db.prepare(`UPDATE auto_memories SET rowid = (SELECT MAX(rowid) + 1 FROM auto_memories),
+          kind = 'style', text = ?, normalized = ?, source = ? WHERE rowid = ?`).run(text, normalized, source, match.rowid!);
+        return "saved" as const;
+      }
+      const result = db.prepare(`INSERT INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (host_id, scope_kind, scope_id, normalized) DO NOTHING`)
+        .run(hostId, scope.kind, scope.id, kind, text, normalized, source);
+      return result.changes ? "saved" as const : "duplicate" as const;
+    };
+    return this.db.isTransaction ? write(this.db) : this.transaction("BEGIN IMMEDIATE", write);
   }
   startupStyles(hostId: string, local: { kind: string; id: string }) {
     if (!this.db) return [];
-    return this.db.prepare(`SELECT text, ${settingsEdited} AS edited FROM auto_memories WHERE host_id = ? AND ${styleRow}
-      AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))
-      ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId)
+    return this.db.prepare(`${activeAuto} SELECT text, ${settingsEdited} AS edited FROM active WHERE ${styleRow}
+      ORDER BY ${endingRow} DESC, (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId)
       .filter((row) => safeText(String(row.text)) && (row.edited || styleKey(String(row.text))))
       .map((row) => String(row.text));
   }
   lookupAuto(hostId: string, local: { kind: string; id: string }, query: string) {
     if (!this.db) return [];
     const filter = textFilter("normalized", "auto_memories_fts", normalized(query), false);
-    return this.db.prepare(`SELECT text, kind, scope_kind AS scope FROM auto_memories
-      WHERE host_id = ? AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))${filter.sql}
+    return this.db.prepare(`${activeAuto} SELECT text, CASE WHEN ${styleRow} THEN 'style' ELSE kind END AS kind,
+      scope_kind AS scope FROM active WHERE 1${filter.sql}
       ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId, ...filter.params);
   }
   status(config: { configuredPath: string | null; lastError: string | null; autoMemory: { learn: boolean; use: boolean } }) {
@@ -318,9 +365,16 @@ export class MemoryService {
       const filter = textFilter("normalized", "auto_memories_fts", normalized(query), false);
       const params = [...scopeParams, ...filter.params];
       const total = Number(db.prepare(`SELECT count(*) AS n FROM auto_memories WHERE 1${scopeSql}${filter.sql}`).get(...params)?.n);
-      const memories = db.prepare(`SELECT rowid, host_id, scope_kind, scope_id, kind, text, source, ${settingsEdited} AS edited
+      const memories = db.prepare(`SELECT rowid, host_id, scope_kind, scope_id, kind, text, source, ${settingsEdited} AS edited,
+        CASE WHEN ${endingRow} THEN (SELECT max(rowid) FROM auto_memories newer
+          WHERE newer.host_id = auto_memories.host_id AND newer.scope_kind = auto_memories.scope_kind
+          AND newer.scope_id = auto_memories.scope_id AND ${endingRow}) END AS latest_ending
         FROM auto_memories WHERE 1${scopeSql}${filter.sql} ORDER BY rowid DESC LIMIT ?`).all(...params, limit)
-        .map((row) => ({ kind: "auto" as const, rowid: Number(row.rowid), hostId: String(row.host_id), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text), category: row.kind === "preference" && styleKey(String(row.text)) ? "style" : String(row.kind), startup: false as const, edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
+        .map((row) => ({ kind: "auto" as const, rowid: Number(row.rowid), hostId: String(row.host_id),
+          scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text),
+          category: row.kind === "preference" && styleKey(String(row.text)) ? "style" : String(row.kind),
+          ...(row.latest_ending != null ? { latestEnding: row.latest_ending === row.rowid } : {}),
+          startup: false as const, edited: Boolean(row.edited), sourceHash: sourceHash(row.source) }));
       return { generation: this.generation, total, truncated: total > memories.length, memories };
     });
   }
@@ -370,8 +424,12 @@ export class MemoryService {
         if (changed(row, target)) return { status: "conflict" as const };
         const kind = row.kind === "procedure" ? "procedure" :
           row.kind === "style" || styleKey(String(row.text)) || styleKey(text) ? "style" : "preference";
-        if (kind === "style" && sameStyle(db, target.hostId, target.scope, text, target.rowid)) return { status: "duplicate" as const };
-        db.prepare(`UPDATE auto_memories SET kind = ?, text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(kind, text, normalized(text), editedSource("paseo-smem-auto", 2, row), ...key);
+        const promote = kind === "style" && endingLiteral(text) && latestEnding(db, target.hostId, target.scope)?.rowid !== target.rowid;
+        const restore = promote && row.text === text;
+        if (!restore && kind === "style" && sameStyle(db, target.hostId, target.scope, text, target.rowid)) return { status: "duplicate" as const };
+        const newest = promote ? "rowid = (SELECT MAX(rowid) + 1 FROM auto_memories)," : "";
+        const source = restore ? String(row.source) : editedSource("paseo-smem-auto", 2, row);
+        db.prepare(`UPDATE auto_memories SET ${newest} kind = ?, text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(kind, text, normalized(text), source, ...key);
         return { status: "updated" as const };
       });
     } catch (error) {
@@ -403,8 +461,7 @@ export class MemoryService {
     const { hostId, local, hash, agentId, turnId, now } = candidate;
     return this.transaction("BEGIN IMMEDIATE", (db) => {
       sweepSuggestions(db, now);
-      if (isSuppressed(db, candidate) || sameStyle(db, hostId, local, candidate.text)
-        || sameStyle(db, hostId, { kind: "host", id: hostId }, candidate.text)) return { status: "duplicate" as const };
+      if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
       db.prepare("INSERT OR IGNORE INTO repeat_occurrences (host_id, scope_kind, scope_id, hash, agent_id, turn_id, seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(hostId, local.kind, local.id, hash, agentId, turnId, now);
       const count = Number(db.prepare("SELECT count(*) AS n FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ? AND seen_at_ms >= ?")

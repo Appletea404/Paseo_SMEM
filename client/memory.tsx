@@ -21,7 +21,7 @@ const ko = {
   autoLearn: "자동 학습",
   autoLearnHint: "대화가 끝나면 지속적인 요청과 검증된 절차를 기억합니다.",
   autoUse: "자동 재사용",
-  autoUseHint: "새 대화에 관련 스타일을 최대 5개 전달하고, 필요한 기억을 검색합니다.",
+  autoUseHint: "대화를 시작하거나 에이전트를 다시 불러올 때 지원되는 제공자에 스타일을 최대 5개 전달합니다. 필요한 기억은 별도로 검색합니다.",
 };
 
 const en: typeof ko = {
@@ -38,7 +38,7 @@ const en: typeof ko = {
   autoLearn: "Automatic learning",
   autoLearnHint: "Saves clear lasting directives and verified procedures from top-level conversations.",
   autoUse: "Automatic reuse",
-  autoUseHint: "New conversations receive up to five relevant styles. Agents can search for other memories when needed.",
+  autoUseHint: "Supported providers receive up to five styles when you start or reopen a conversation. Agents can look up other memories as needed.",
 };
 
 const dictionaries = { ko, en };
