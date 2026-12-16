@@ -28,6 +28,8 @@ test("proposal tool schema exposes object and array inputs and validates actions
   assert.equal(proposeInput.safeParse({ action: "propose" }).success, false);
   const candidates = [{ id: "a", text: "one", scopeKind: "host" }, { id: "b", text: "two", scopeKind: "project" }];
   assert.equal(proposeInput.safeParse({ action: "propose", locator: source.locator, candidates }).success, true);
+  const defaults = proposeInput.parse({ action: "propose", locator: source.locator, candidates: [{ id: "a", text: "one" }, candidates[1]] });
+  assert.deepEqual(defaults.candidates?.map(item => item.scopeKind), ["host", "project"]);
   assert.equal(proposeInput.safeParse({ action: "propose", locator: JSON.stringify(source.locator), candidates }).success, false);
   assert.equal(proposeInput.safeParse({ action: "propose", locator: source.locator, candidates: JSON.stringify(candidates) }).success, false);
   assert.equal(proposeInput.safeParse({ action: "propose", locator: source.locator, candidates: candidates.slice(0, 1) }).success, false);
@@ -349,6 +351,31 @@ test("automatic lookup keeps local-first newest order and the five-entry limit",
   assert.deepEqual(service.lookupAuto("host-a", local, "HOST reports").map((row) => row.text), [3, 2, 1].map((n) => `Include host ${n} in failure reports.`));
   assert.deepEqual(service.lookupAuto("host-a", local, "in 2").map((row) => row.text), ["Include item 2 in failure reports.", "Include host 2 in failure reports."]);
   assert.deepEqual(service.lookupAuto("host-b", local, "failure"), []);
+}));
+
+test("automatic startup filters unsafe and unknown sources before the limit and keeps styles separate", () => withService((service, path) => {
+  service.configure(path);
+  const host = { kind: "host", id: "host-a" };
+  const local = { kind: "project", id: "project-a" };
+  const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, savedId: "private" });
+  const save = (scope: typeof host, text: string, origin = source) =>
+    service.saveAuto(host.id, scope, "preference", text, normalized(text), origin);
+  save(local, "List the active branch.");
+  save(host, "한국어로");
+  for (let i = 1; i <= 5; i++) save(host, `Report summary ${i}`);
+  save(host, "Old free text", "legacy");
+  save({ kind: "project", id: "other" }, "Unrelated project");
+  for (let i = 1; i <= 5; i++) save(host, `Include the password ${i}`);
+  assert.deepEqual(service.startupAuto(host.id, local), {
+    styles: ["한국어로"],
+    memories: [
+      { kind: "preference", scope: "project", text: "List the active branch." },
+      ...[5, 4, 3, 2].map(n => ({ kind: "preference", scope: "host", text: `Report summary ${n}` })),
+    ],
+  });
+  assert.equal(service.lookupAuto(host.id, local, "password").length, 0);
+  assert.equal(service.lookupAuto(host.id, local, "Old free").length, 1);
+  assert.deepEqual(service.startupAuto("host-b", local), { styles: [], memories: [] });
 }));
 
 test("editing an approved memory excludes it from startup and keeps one original source", () => withService((service, path) => {

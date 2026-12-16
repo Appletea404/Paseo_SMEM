@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
-import { defaultStyleRules, memoryEdit, memorySearch, memorySuggestion, memorySuggestionItem, memorySuggestionResolve, styleSettings, type StyleRules } from "../shared/contracts.ts";
+import { autoLookupInput, autoMemorySaved, defaultStyleRules, memoryEdit, memorySearch, memorySuggestion, memorySuggestionItem, memorySuggestionResolve, styleSettings, type StyleRules } from "../shared/contracts.ts";
 
 const scratch = tmpdir();
 const preference = "Include the exact failing test name in failure reports.";
@@ -97,7 +97,7 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     const target = { ...input, generation, revision: suggestion.revision };
     function choose(action: "save" | "dismiss" = "save", changes: object = {}) {
       const data = memorySuggestionResolve.input.parse(action === "save" ? {
-        ...target, action, text: suggestion!.text, scope: suggestion!.requestedScope ?? "local",
+        ...target, action, text: suggestion!.text, scope: suggestion!.requestedScope ?? "host",
         overlapToken: suggestion!.overlap!.token, ...changes,
       } : { ...target, action });
       return memorySuggestionResolve.output.parse(service.handlers["memory.suggestion.resolve"]!(data));
@@ -130,7 +130,8 @@ test("a new ending waits for a choice and keeping the original does not store th
   assert.equal(f.notices.length, 2);
   const { suggestion, choose } = f.review();
   assert.equal(suggestion.text, newEnding);
-  assert.deepEqual(suggestion.overlap?.existing, [{ text: ending, scope: "project", groups: ["ending"] }]);
+  assert.equal(suggestion.requestedScope, "host");
+  assert.deepEqual(suggestion.overlap?.existing, [{ text: ending, scope: "host", groups: ["ending"] }]);
   assert.match((await f.open()).appendSystemPrompt.join("\n"), /"일지도\?"/);
   assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /레후/);
   assert.equal(choose("save", { overlapToken: undefined }).status, "overlap");
@@ -190,7 +191,7 @@ test("new speech, language, length, tone, format and ordering choices replace on
     await f.complete(`앞으로 ${old}`, old);
     await f.complete(`앞으로 ${next}`, next);
     const review = f.review();
-    assert.deepEqual(review.suggestion.overlap?.existing, [{ text: old, scope: "project", groups: [group] }]);
+    assert.deepEqual(review.suggestion.overlap?.existing, [{ text: old, scope: "host", groups: [group] }]);
     assert.equal(review.choose().status, "saved");
   }
   f.agent.activeTurn = { turnId: "lookup" };
@@ -207,7 +208,7 @@ test("new speech, language, length, tone, format and ordering choices replace on
 test("the card compares an inherited style locally and does not overwrite a host default", async (t) => {
   const f = await fixture(t);
   await f.complete(`앞으로 모든 프로젝트에서 ${ending}`, "host");
-  await f.complete(`앞으로 ${newEnding}`, "local");
+  await f.complete(`앞으로 이 프로젝트에서만 ${newEnding}`, "local");
   const change = f.review();
   assert.equal(change.suggestion.requestedScope, "local");
   assert.equal(change.suggestion.overlap?.existing[0]?.scope, "host");
@@ -316,7 +317,7 @@ test("an open that loses its workspace or reuse permission while loading does no
 test("the most recent ending wins, including when the user switches back to a previous ending", async (t) => {
   const f = await fixture(t);
   const prompt = async () => (await f.open()).appendSystemPrompt.join("\n");
-  await f.complete("앞으로는 말끝에 일지도? 란 말을 붙여줘", "first");
+  await f.complete("앞으로는 문장 끝에 '일지도?'를 넣어 주세요", "first");
   await f.complete("앞으로 존댓말로", "tone");
   await f.complete(`앞으로 ${newEnding}`, "change");
   assert.equal(f.list().total, 2);
@@ -439,7 +440,7 @@ test("a replay of an earlier save cannot revert a later ending, but fresh repeat
 
 test("an explicit local ending overrides even a newer host default without changing another project", async (t) => {
   const f = await fixture(t);
-  await f.complete(directiveWithEnding, "local");
+  await f.complete(`앞으로 이 프로젝트에서만 ${ending}`, "local");
   await f.complete(`앞으로 모든 프로젝트에서 ${newEnding}`, "common");
   const prompt = async () => (await f.open()).appendSystemPrompt.join("\n");
   assert.match(await prompt(), /일지도\?/);
@@ -471,14 +472,14 @@ test("a short retry preface followed by a configured trigger can introduce an en
   await f.complete("다시 해보자, 앞으로는 말끝에 다른 단어를 붙일까요?", "question");
   await f.complete("다시 해보자, 앞으로는 다른 업무를 맡아줘", "task");
   assert.equal(f.list("auto").total, 1);
-  assert.deepEqual(f.notices.map((entry) => entry.data), [{ text: "말끝에 일지도? 란말을 붙여" }]);
+  assert.deepEqual(f.notices.map((entry) => entry.data), [{ text: "말끝에 일지도? 란말을 붙여", scope: "host" }]);
 });
 
 test("a literal question mark in an ending is stored automatically, searchable and reused once", async (t) => {
   const f = await fixture(t);
-  await f.complete(directiveWithEnding, "original");
+  await f.complete(`앞으로 이 프로젝트에서만 ${ending}`, "original");
   assert.deepEqual(f.list().memories.map((row: { text: string }) => row.text), [ending]);
-  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: ending }]);
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: ending, scope: "project" }]);
   const startup = async () => (await f.open()).appendSystemPrompt.join("\n");
   assert.ok((await startup()).includes(ending));
   f.agent.activeTurn = { turnId: "search" };
@@ -496,7 +497,7 @@ test("Antigravity reuses a custom-trigger ending after reopening the database on
   f.rules({ triggers: ["앞으론"], repeatMode: "off" });
   await f.complete(directiveWithEnding, "disabled-trigger");
   assert.equal(f.list("auto").total, 0);
-  await f.complete(`앞으론 ${ending}`, "custom-trigger");
+  await f.complete(`앞으론 이 워크스페이스에서만 ${ending}`, "custom-trigger");
   assert.equal(f.list().total, 1);
   const reopened = harness(f.configPath);
   const next = interaction("antigravity");
@@ -647,19 +648,19 @@ test("literal endings participate in repeated-style settings without admitting o
   assert.equal(f.notices.length, 1);
 });
 
-test("short Korean cues store just the instruction once and reuse it in the same project", async (t) => {
+test("short Korean cues store just the instruction once and reuse it across projects", async (t) => {
   const f = await fixture(t);
   assert.deepEqual(f.rules(), defaultStyleRules);
   await f.complete("앞으로 존댓말로", "t1");
   await f.complete("앞으로도, 존댓말로 답해 주세요!", "t2");
   await f.complete("앞으로는: 표로 정리해줘", "t3");
   await f.complete("다음부터는 한국어로", "t4");
-  assert.deepEqual(f.notices.map((item) => item.data), [{ text: "존댓말로" }, { text: "표로 정리해줘" }, { text: "한국어로" }]);
+  assert.deepEqual(f.notices.map((item) => item.data), [{ text: "존댓말로", scope: "host" }, { text: "표로 정리해줘", scope: "host" }, { text: "한국어로", scope: "host" }]);
   assert.equal(f.list().total, 3);
   const startup = async () => (await f.open()).appendSystemPrompt.join("\n");
   assert.match(await startup(), /존댓말로/);
   f.workspace.projectId = "other";
-  assert.doesNotMatch(await startup(), /존댓말로/);
+  assert.match(await startup(), /존댓말로/);
   await f.complete("앞으로도 모든 프로젝트에서 짧게 답해줘", "host");
   f.workspace.projectId = "project-a";
   assert.match(await startup(), /짧게 답해줘/);
@@ -681,7 +682,9 @@ test("equivalent Korean styles count distinct completed turns and save once at t
   await f.complete("답변은 짧게 해주세요.", "t4");
   await f.complete("간략하게 답변해주세요", "t5");
   assert.equal(f.list().total, 1);
-  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: "답변은 짧게 해주세요." }]);
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: "답변은 짧게 해주세요.", scope: "host" }]);
+  f.workspace.projectId = "project-c";
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /답변은 짧게 해주세요/);
   const db = new DatabaseSync(f.databasePath, { readOnly: true });
   try {
     const rows = db.prepare("SELECT source FROM auto_memories").all();
@@ -845,7 +848,7 @@ test("a completed turn posts the exact stored preference in one chat notice", as
   await f.hooks["agent.turn.after"]!(completed, f.environment);
   await f.hooks["agent.turn.after"]!(completed, f.environment);
   assert.deepEqual(savedAtNotice, [preference]);
-  assert.deepEqual(f.notices, [{ type: "plugin", id: "auto-memory-saved:turn-a", kind: "auto-memory-saved", version: 2, data: { text: preference } }]);
+  assert.deepEqual(f.notices, [{ type: "plugin", id: "auto-memory-saved:turn-a", kind: "auto-memory-saved", version: 2, data: { text: preference, scope: "host" } }]);
   f.agent.activeTurn = { turnId: "turn-b" };
   f.setUser("Review the failing test output.", 2);
   assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
@@ -860,7 +863,7 @@ test("the optional learning tool posts a notice only for a new SQLite row", asyn
   f.setUser(`For future work, ${preference}`);
   assert.equal(await f.learn(), "saved");
   assert.equal(await f.learn(), "duplicate");
-  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: preference }]);
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: preference, scope: "host" }]);
 
   const db = new DatabaseSync(f.databasePath);
   try { db.exec("CREATE TRIGGER reject_insert BEFORE INSERT ON auto_memories BEGIN SELECT RAISE(ABORT, 'disk test'); END"); }
@@ -891,13 +894,14 @@ for (const provider of ["omp", "antigravity"]) {
 
     const next = interaction(provider);
     next.agent.id = next.handle.id = next.page.agentId = next.request.agentId = "agent-b";
+    next.workspace.projectId = "project-b";
     next.setUser("Check the formatting of the failing test report.");
     const opened = await f.hooks["agent.open.before"]!({ request: next.request }, next.environment);
     assert.deepEqual(opened.tools.map((tool: { name: string }) => tool.name), [...approvals, "memory_auto_lookup", "memory_auto_learn"]);
-    assert.doesNotMatch(opened.appendSystemPrompt.join("\n"), /Include the exact failing test name/);
+    assert.match(opened.appendSystemPrompt.join("\n"), /Include the exact failing test name/);
     const lookup = opened.tools.find((tool: { name: string }) => tool.name === "memory_auto_lookup");
     const { memories } = (await lookup.execute({ query: "failing test" }, next.environment)).structuredContent;
-    assert.deepEqual(memories.map((row: { kind: string; scope: string; text: string }) => ({ ...row })), [{ kind: "preference", scope: "project", text: preference }]);
+    assert.deepEqual(memories.map((row: { kind: string; scope: string; text: string }) => ({ ...row })), [{ kind: "preference", scope: "host", text: preference }]);
 
     next.agent.parentAgentId = next.request.parentAgentId = source.agent.id;
     next.setUser("For future work, Include trace names in failure reports.");
@@ -912,9 +916,10 @@ for (const provider of ["omp", "antigravity"]) {
 
 test("local and explicit common memories stay within their exact host and project or workspace", async (t) => {
   const f = await fixture(t);
+  f.setUser(`For future work, in this project only, ${preference}`);
   assert.equal(await f.learn(), "saved");
   assert.equal(await f.learn(), "duplicate");
-  f.setUser(`For future work, ${preference.toUpperCase()}`);
+  f.setUser(`For future work, in this project only, ${preference.toUpperCase()}`);
   assert.equal(await f.learn(preference.toUpperCase()), "duplicate");
   f.workspace.projectId = "foreign-project";
   assert.deepEqual(await f.lookup(), []);
@@ -925,7 +930,7 @@ test("local and explicit common memories stay within their exact host and projec
   f.workspace.projectId = "project-a";
   assert.deepEqual(await f.lookup(), []);
   f.workspace.projectId = null;
-  f.setUser(`From now on, ${preference}`);
+  f.setUser(`From now on, in this workspace only, ${preference}`);
   assert.equal(await f.learn(), "saved");
   assert.deepEqual((await f.lookup()).map((row) => row.scope), ["workspace"]);
   f.handle.workspaceId = f.agent.workspaceId = "workspace-b";
@@ -937,6 +942,90 @@ test("local and explicit common memories stay within their exact host and projec
   for (const tool of tools.filter((tool: { name: string }) => tool.name.startsWith("memory_auto_"))) {
     assert.equal(tool.input.safeParse({ kind: "preference", text: preference, query: "failing test", scopeId: "host-b", approved: true }).success, false);
   }
+});
+
+test("a fresh agent on another project receives shared preferences on every open, without needing a lookup", async (t) => {
+  const f = await fixture(t);
+  await f.complete(`For future work, ${preference}`, "preference");
+  await f.complete("앞으로 한국어로 답해주세요", "style");
+  await f.complete("앞으로 이 프로젝트에서만 결과에 모듈 이름을 적어주세요", "local");
+  assert.deepEqual(autoMemorySaved.schema.parse(f.notices[0]!.data), { text: preference, scope: "host" });
+  assert.deepEqual(autoMemorySaved.schema.parse({ text: preference }), { text: preference });
+
+  const reopened = harness(f.configPath);
+  try {
+    const next = interaction("claude");
+    next.agent.id = next.handle.id = next.page.agentId = next.request.agentId = "other-agent";
+    next.workspace.projectId = "other-project";
+    next.agent.workspaceId = next.handle.workspaceId = next.request.workspaceId = "other-workspace";
+    const open = (reason: string) => reopened.hooks["agent.open.before"]!({
+      request: { ...next.request, reason, capabilities: { ...capabilities, tools: false } },
+    }, next.environment);
+    for (const reason of ["create", "resume", "refresh", "import"]) {
+      const result = await open(reason);
+      assert.deepEqual(result.tools, []);
+      const prompt = result.appendSystemPrompt.join("\n");
+      assert.ok(prompt.includes(preference));
+      assert.match(prompt, /한국어로 답해주세요/);
+      assert.doesNotMatch(prompt, /모듈 이름|memory_auto_lookup|savedId|fingerprint|agent-a/);
+    }
+    next.handle.address.serverId = "different-host";
+    assert.doesNotMatch((await open("resume")).appendSystemPrompt.join("\n"), /failing test name|한국어로/);
+    next.handle.address.serverId = "host-a";
+    reopened.handlers["memory.auto-settings"]!({ use: false });
+    assert.doesNotMatch((await open("refresh")).appendSystemPrompt.join("\n"), /failing test name|한국어로/);
+  } finally { await reopened.cleanup?.(); }
+});
+
+test("lookup without keywords works on an initial user prompt but learning still needs a client message ID", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.learn(), "saved");
+  f.workspace.projectId = "project-b";
+  f.page.entries = [f.entry({ type: "user_message", text: "앞으로 한국어로 답해 주세요" }, 2)];
+  const recent = async () => ((await f.call("memory_auto_lookup", {})) as { memories: object[] }).memories;
+  assert.deepEqual((await recent()).map((item) => ({ ...item })), [{ text: preference, kind: "preference", scope: "host" }]);
+  assert.equal(await f.learn("한국어로 답해 주세요"), "skipped");
+  assert.equal(autoLookupInput.safeParse({ query: " " }).success, false);
+  assert.equal(autoLookupInput.safeParse({ scope: "other" }).success, false);
+  f.setUser("<paseo-message>hello</paseo-message>");
+  assert.deepEqual(await recent(), []);
+  f.setUser("What do you remember?");
+  f.agent.labels["smem-auto"] = "off";
+  assert.deepEqual(await recent(), []);
+});
+
+test("explicit workspace and project restrictions apply to both launch and lookup, even within one project", async (t) => {
+  const f = await fixture(t);
+  await f.complete("앞으로 한국어로", "common");
+  await f.complete("앞으로 이 프로젝트에서만 영어로", "project");
+  assert.equal(f.review().choose().status, "saved");
+  await f.complete("앞으로 이 워크스페이스에서만 결과에 작업 번호를 기재해 주세요", "workspace");
+  f.agent.activeTurn = { turnId: "lookup" };
+  f.setUser("저장된 설정 확인");
+  const check = async (projectId: string, workspaceId: string, language: string, includeNumber: boolean) => {
+    f.workspace.projectId = projectId;
+    f.agent.workspaceId = f.request.workspaceId = f.handle.workspaceId = workspaceId;
+    const prompt = (await f.open()).appendSystemPrompt.join("\n");
+    assert.ok(prompt.includes(language));
+    assert.ok(!prompt.includes(language === "영어로" ? "한국어로" : "영어로"));
+    assert.equal(prompt.includes("작업 번호"), includeNumber);
+    assert.deepEqual((await f.lookup("작업 번호")).map(row => row.scope), includeNumber ? ["workspace"] : []);
+    assert.equal((await f.lookup(language)).length, 1);
+  };
+  await check("project-a", "workspace-a", "영어로", true);
+  await check("project-a", "workspace-b", "영어로", false);
+  await check("project-b", "workspace-c", "한국어로", false);
+});
+
+test("an open without a workspace receives only host memories", async (t) => {
+  const f = await fixture(t);
+  await f.complete("앞으로 결과에 요약을 먼저 포함해주세요", "common");
+  await f.complete("앞으로 이 프로젝트에서만 표로 작성해줘", "local");
+  const request = { ...f.request, workspaceId: null };
+  const paseo = { agents: { ref: () => ({ address: f.handle.address, current: () => null }) } };
+  const opened = await f.hooks["agent.open.before"]!({ request }, { paseo });
+  assert.match(opened.appendSystemPrompt.join("\n"), /결과에 요약/);
+  assert.doesNotMatch(opened.appendSystemPrompt.join("\n"), /표로 작성/);
 });
 
 test("one-off or absent signals, unrelated claims, sensitive and synthetic inputs are skipped", async (t) => {
@@ -1015,6 +1104,11 @@ test("procedures require the named current-turn shell verification with positive
   f.page.entries = [user, f.entry(evidence, 2)];
   assert.equal(await f.learn(procedure), "skipped");
   assert.equal(await f.learn(procedure, "procedure"), "saved");
+  f.workspace.projectId = "other-project";
+  const prompt = (await f.open()).appendSystemPrompt.join("\n");
+  assert.ok(prompt.includes(procedure));
+  assert.match(prompt, /"kind":"procedure"/);
+  assert.doesNotMatch(prompt, /# pass|call-a|fingerprint/);
   assert.deepEqual((await f.lookup("regression suite")).map((row) => row.text), [procedure]);
   const db = new DatabaseSync(f.databasePath, { readOnly: true });
   try {
@@ -1089,7 +1183,7 @@ test("independent persisted toggles gate old tools and keep approved-only startu
     const newSession = await reopened.hooks["agent.open.before"]!({ request: f.request }, f.environment);
     const automatic = newSession.tools.find((tool: { name: string }) => tool.name === "memory_auto_lookup");
     assert.equal((await automatic.execute({ query: "failing test" }, f.environment)).structuredContent.memories.length, 1);
-    assert.doesNotMatch(newSession.appendSystemPrompt.join("\n"), /failing test/);
+    assert.match(newSession.appendSystemPrompt.join("\n"), /failing test/);
   } finally { await reopened.cleanup?.(); }
 });
 
@@ -1110,7 +1204,10 @@ test("Claude can learn and a new same-project workspace gets at most five releva
   const lookup = opened.tools.find((tool: { name: string }) => tool.name === "memory_auto_lookup");
   const { structuredContent } = await lookup.execute({ query: "failure reports" }, next.environment);
   assert.deepEqual(structuredContent.memories.map((row: { text: string }) => row.text), sentences.slice(1).reverse());
-  assert.doesNotMatch(opened.appendSystemPrompt.join("\n"), /Include stderr/);
+  const prompt = opened.appendSystemPrompt.join("\n");
+  assert.match(prompt, /Include stderr/);
+  assert.doesNotMatch(prompt, /Include traces/);
+  assert.equal((prompt.match(/in failure reports\./g) ?? []).length, 5);
 });
 
 test("settings edits and deletions change automatic memories without new agent tools", async (t) => {
@@ -1119,7 +1216,7 @@ test("settings edits and deletions change automatic memories without new agent t
   const listed = f.handlers["memory.search"]!({ kind: "auto", query: "failing test" });
   assert.equal(listed.total, 1);
   const { rowid, sourceHash, ...item } = listed.memories[0];
-  assert.deepEqual(item, { kind: "auto", hostId: "host-a", scope: { kind: "project", id: "project-a" }, text: preference, category: "preference", startup: false, edited: false });
+  assert.deepEqual(item, { kind: "auto", hostId: "host-a", scope: { kind: "host", id: "host-a" }, text: preference, category: "preference", startup: false, edited: false });
   const target = { kind: "auto", generation: listed.generation, rowid, hostId: item.hostId, scope: item.scope, expectedText: preference, expectedSourceHash: sourceHash };
   const edited = "Include the exact failing trace name in failure reports.";
   assert.equal(f.handlers["memory.edit"]!({ ...target, text: "Include the API key in failure reports." }).status, "invalid");
@@ -1128,11 +1225,13 @@ test("settings edits and deletions change automatic memories without new agent t
   assert.deepEqual(await f.lookup("test name"), []);
   const changed = f.handlers["memory.search"]!({ kind: "auto", query: "trace" }).memories[0];
   assert.equal(changed.edited, true);
+  assert.ok((await f.open()).appendSystemPrompt.join("\n").includes(edited));
   assert.deepEqual((await f.open()).tools.map((tool: { name: string }) => tool.name), [...approvals, "memory_auto_lookup", "memory_auto_learn"]);
   assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: preference }), { status: "conflict" });
   assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: edited }), { status: "conflict" });
   assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: edited, expectedSourceHash: changed.sourceHash }), { status: "deleted" });
   assert.deepEqual(await f.lookup("failure reports"), []);
+  assert.ok(!(await f.open()).appendSystemPrompt.join("\n").includes(edited));
   assert.equal(await f.learn(), "saved");
   assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
 });

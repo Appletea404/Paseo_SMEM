@@ -11,7 +11,7 @@ export const proposalSchema = z.object({ id: z.string(), revision: z.number().in
 export const proposeInput = z.object({
   action: z.enum(["sources", "propose", "status"]).describe("Call sources, then propose, then status after each native response."),
   locator: locatorSchema.optional().describe("Required for propose: copy a locator returned by sources."),
-  candidates: z.array(z.object({ id: z.string().min(1), text: memoryText, scopeKind: z.enum(["project", "host"]) })).min(2).optional().describe("Required for propose: faithful alternatives without strengthening the request."),
+  candidates: z.array(z.object({ id: z.string().min(1), text: memoryText, scopeKind: z.enum(["project", "host"]).default("host") })).min(2).optional().describe("Propose faithful alternatives. Use host across projects unless the user limits the memory to this project."),
   proposalId: z.string().min(1).optional().describe("Required for status."),
   revision: z.number().int().positive().optional().describe("Required for status."),
 }).refine((input) => input.action !== "propose" || (input.locator !== undefined && input.candidates !== undefined), { message: "Propose requires locator and candidates." }).refine((input) => input.action !== "status" || (input.proposalId !== undefined && input.revision !== undefined), { message: "Status requires proposalId and revision." });
@@ -60,9 +60,11 @@ export const styleSettings = defineRpc({
   output: z.object({ rules: styleRulesSchema, conflict: z.boolean() }),
 });
 export const autoLearnInput = z.object({ kind: z.enum(["preference", "procedure"]), text: z.string().trim().min(1).max(240), suggest: z.literal(true).optional() }).strict();
-export const autoLookupInput = z.object({ query: z.string().trim().min(2).max(100) }).strict();
+export const autoLookupInput = z.object({ query: z.string().trim().min(2).max(100).optional() }).strict();
 export const autoMemorySavedV1 = { kind: "auto-memory-saved", version: 1, schema: z.object({}).strict() } as const;
-export const autoMemorySaved = { kind: autoMemorySavedV1.kind, version: 2, schema: z.object({ text: autoLearnInput.shape.text }).strict() } as const;
+export const autoMemorySaved = { kind: autoMemorySavedV1.kind, version: 2, schema: z.object({
+  text: autoLearnInput.shape.text, scope: z.enum(["host", "project", "workspace"]).optional(),
+}).strict() } as const;
 const viewScopeSchema = z.object({ kind: z.string(), id: z.string() });
 const countSchema = z.number().int().nonnegative();
 export const lookupOutput = z.object({ total: countSchema, truncated: z.boolean(), memories: z.array(z.object({ id: z.string(), text: z.string(), scope: lookupScopeSchema, verification: z.string() })) });

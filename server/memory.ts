@@ -33,25 +33,30 @@ const autoRow = "rowid = ? AND host_id = ? AND scope_kind = ? AND scope_id = ?";
 const styleRow = "(kind = 'style' OR (kind = 'preference' AND smem_style(text) IS NOT NULL))";
 const endingRow = "(kind IN ('style','preference') AND smem_ending(text) = 1)";
 // Compare and deliver the same whole instructions. A newer style wins only after confirmation.
-// Local instructions take priority over host defaults before search terms and limits are applied.
+// Exact workspace and project overrides win before search terms and limits are applied.
 const activeAuto = `WITH scoped AS NOT MATERIALIZED (
-    SELECT rowid, * FROM auto_memories WHERE host_id = ?
-    AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?))
+    SELECT rowid, *, CASE scope_kind WHEN 'workspace' THEN 0 WHEN 'project' THEN 1 ELSE 2 END AS specificity
+    FROM auto_memories WHERE host_id = ?
+    AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'host' AND scope_id = ?) OR (scope_kind = 'workspace' AND scope_id = ?))
   ), ranked AS (
     SELECT s.rowid AS id, row_number() OVER (
-      PARTITION BY g.value ORDER BY (s.scope_kind = 'host'), s.rowid DESC
+      PARTITION BY g.value ORDER BY s.specificity, s.rowid DESC
     ) AS priority
     FROM scoped s, json_each(smem_groups(s.text)) g WHERE s.kind IN ('style','preference')
   ), active AS (
     SELECT * FROM scoped WHERE rowid NOT IN (SELECT id FROM ranked WHERE priority > 1)
   )`;
 
+function autoScopes(hostId: string, local: AutoScope, workspaceId?: string) {
+  return [hostId, local.kind, local.id, hostId, workspaceId ?? null];
+}
+
 function styleOverlap(db: DatabaseSync, host: string, scope: AutoScope, text: string, target: string): StyleOverlap | undefined {
   const key = styleKey(text);
   const groups = styleGroups(key);
   if (!groups.length) return;
   const rows = db.prepare(`${activeAuto} SELECT rowid, scope_kind, text, source FROM active WHERE ${styleRow}
-    ORDER BY (scope_kind = 'host'), rowid DESC`).all(host, scope.kind, scope.id, host);
+    ORDER BY specificity, rowid DESC`).all(...autoScopes(host, scope));
   const existing: StyleOverlap["existing"] = [];
   const identities = [];
   for (const row of rows) {
@@ -74,7 +79,7 @@ function checkChoice(overlap: StyleOverlap | undefined, token?: string) {
 }
 
 function previousStyles(db: DatabaseSync, host: string, scope: AutoScope) {
-  const hidden = db.prepare(`${activeAuto} SELECT id FROM ranked WHERE priority > 1`).all(host, scope.kind, scope.id, host);
+  const hidden = db.prepare(`${activeAuto} SELECT id FROM ranked WHERE priority > 1`).all(...autoScopes(host, scope));
   return new Set(hidden.map((row) => Number(row.id)));
 }
 
@@ -147,7 +152,7 @@ function isSuppressed(db: DatabaseSync, { hostId, local, hash, text, normalizedT
     // The saved-card cooldown must not block a fresh series of requests for a superseded style.
     const applied = db.prepare(`${activeAuto} SELECT max(rowid IN (SELECT rowid FROM active)) AS applied
       FROM scoped WHERE kind IN ('style','preference') AND smem_style(text) = ?`)
-      .get(hostId, local.kind, local.id, hostId, key)?.applied;
+      .get(...autoScopes(hostId, local), key)?.applied;
     if (applied) return true;
     previous = applied === 0;
   } else if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND normalized = ?
@@ -209,6 +214,7 @@ export class MemoryService {
     try {
       db.function("smem_lower", { deterministic: true }, (value) => typeof value === "string" ? foldCase(value) : null);
       db.function("smem_style", { deterministic: true }, (value) => typeof value === "string" ? styleKey(value) ?? null : null);
+      db.function("smem_safe", { deterministic: true }, (value) => typeof value === "string" && value.trim() && safeText(value) ? 1 : 0);
       db.function("smem_groups", { deterministic: true }, (value) => {
         if (typeof value !== "string") return "[]";
         const groups = styleGroups(styleKey(value));
@@ -386,19 +392,35 @@ export class MemoryService {
     };
     return this.db.isTransaction ? write(this.db) : this.transaction("BEGIN IMMEDIATE", write);
   }
-  startupStyles(hostId: string, local: { kind: string; id: string }) {
-    if (!this.db) return [];
-    return this.db.prepare(`${activeAuto} SELECT text, ${settingsEdited} AS edited FROM active WHERE ${styleRow}
-      ORDER BY ${endingRow} DESC, (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId)
-      .filter((row) => safeText(String(row.text)) && (row.edited || styleKey(String(row.text))))
-      .map((row) => String(row.text));
+  startupAuto(hostId: string, local: AutoScope, workspaceId?: string) {
+    const styles: string[] = [];
+    const memories: { kind: string; scope: string; text: string }[] = [];
+    if (!this.db) return { styles, memories };
+    // Keep a separate budget for response styles. Legacy free text stays search-only.
+    const rows = this.db.prepare(`${activeAuto}, eligible AS (
+        SELECT rowid, text, scope_kind, kind, specificity, ${styleRow} AS style, ${endingRow} AS ending
+        FROM active WHERE smem_safe(text) AND (
+          (${styleRow} AND (${settingsEdited} OR smem_style(text) IS NOT NULL))
+          OR (NOT ${styleRow} AND kind IN ('preference', 'procedure') AND
+            CASE WHEN json_valid(source) THEN json_extract(source, '$.format') = 'paseo-smem-auto' ELSE 0 END)
+        )
+      ), ordered AS (
+        SELECT *, row_number() OVER (PARTITION BY style ORDER BY ending DESC, specificity, rowid DESC) AS position
+        FROM eligible
+      ) SELECT text, kind, scope_kind, style FROM ordered WHERE position <= 5 ORDER BY position`)
+      .all(...autoScopes(hostId, local, workspaceId));
+    for (const row of rows) {
+      if (row.style) styles.push(String(row.text));
+      else memories.push({ kind: String(row.kind), scope: String(row.scope_kind), text: String(row.text) });
+    }
+    return { styles, memories };
   }
-  lookupAuto(hostId: string, local: { kind: string; id: string }, query: string) {
+  lookupAuto(hostId: string, local: AutoScope, query: string, workspaceId?: string) {
     if (!this.db) return [];
     const filter = textFilter("normalized", "auto_memories_fts", normalized(query), false);
     return this.db.prepare(`${activeAuto} SELECT text, CASE WHEN ${styleRow} THEN 'style' ELSE kind END AS kind,
-      scope_kind AS scope FROM active WHERE 1${filter.sql}
-      ORDER BY (scope_kind = 'host'), rowid DESC LIMIT 5`).all(hostId, local.kind, local.id, hostId, ...filter.params);
+      scope_kind AS scope FROM active WHERE smem_safe(text)${filter.sql}
+      ORDER BY specificity, rowid DESC LIMIT 5`).all(...autoScopes(hostId, local, workspaceId), ...filter.params);
   }
   status(config: { configuredPath: string | null; lastError: string | null; autoMemory: { learn: boolean; use: boolean } }) {
     const base = { ...config, connectedPath: this.dbPath ?? null, connected: Boolean(this.db), generation: this.generation || null, journalMode: this.journalMode ?? null, busyTimeoutMs: this.busyTimeoutMs };
@@ -550,25 +572,32 @@ export class MemoryService {
       return { status: "deleted" as const };
     });
   }
-  recordRepeat(candidate: SuggestionCandidate, threshold: number, autoSave: boolean) {
+  recordRepeat(candidate: SuggestionCandidate, threshold: number, autoSave: boolean, scope: AutoScope = { kind: "host", id: candidate.hostId }) {
     if (!this.db) return { status: "unavailable" as const };
-    const { hostId, local, hash, agentId, turnId, now } = candidate;
+    // An explicitly local request must not contribute evidence for host-wide sharing.
+    const request = scope.kind === "host" ? candidate : { ...candidate, hash: sourceHash(`local:${candidate.hash}`) };
+    const { hostId, local, hash, agentId, turnId, now } = request;
     return this.transaction("BEGIN IMMEDIATE", (db) => {
       sweepSuggestions(db, now);
-      if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
+      if (isSuppressed(db, request)) return { status: "duplicate" as const };
       db.prepare("INSERT OR IGNORE INTO repeat_occurrences (host_id, scope_kind, scope_id, hash, agent_id, turn_id, seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(hostId, local.kind, local.id, hash, agentId, turnId, now);
       const count = Number(db.prepare("SELECT count(*) AS n FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ? AND seen_at_ms >= ?")
         .get(hostId, local.kind, local.id, hash, now - WINDOW_MS)?.n);
       if (count < threshold) return { status: "recorded" as const };
-      if (autoSave && !styleOverlap(db, hostId, local, candidate.text, turnId)) {
-        const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, verification: "repeat", occurrences: count, agentId, turnId, savedId: randomUUID() });
-        const status = this.saveAuto(hostId, local, "style", candidate.text, candidate.normalizedText, source);
+      // Count evidence locally, but compare and save against the intended reuse scope.
+      const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, verification: "repeat", occurrences: count, agentId, turnId, savedId: randomUUID() });
+      if (autoSave && !styleOverlap(db, hostId, scope, candidate.text, turnId)) {
+        const status = this.saveAuto(hostId, scope, "style", candidate.text, candidate.normalizedText, source);
         db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash = ?").run(hostId, local.kind, local.id, hash);
         return { status };
       }
       if (pendingCount(db, hostId) >= MAX_PENDING_PER_HOST) return { status: "limited" as const };
-      const id = insertSuggestion(db, "repeat", count, candidate);
+      const id = insertSuggestion(db, "repeat", count, request);
+      if (id && scope.kind !== "host") {
+        db.prepare(`INSERT INTO memory_style_reviews (suggestion_id, agent_id, turn_id, requested_scope, source)
+          VALUES (?, ?, ?, 'local', ?)`).run(id, agentId, turnId, source);
+      }
       return id ? { status: "suggested" as const, id, dbPath: this.dbPath } : { status: "limited" as const };
     });
   }
@@ -604,15 +633,16 @@ export class MemoryService {
       sweepSuggestions(db, now);
       const row = db.prepare(`SELECT s.*, r.requested_scope FROM memory_suggestions s
         LEFT JOIN memory_style_reviews r ON r.suggestion_id = s.id AND r.agent_id = s.agent_id WHERE s.id = ?`).get(suggestionId);
-      const scope = row?.requested_scope === "host" ? { kind: "host", id: String(row.host_id) }
+      const requestedScope = row?.requested_scope === "local" ? "local" : "host";
+      const scope = requestedScope === "host" ? { kind: "host", id: String(row?.host_id) }
         : { kind: String(row?.local_kind), id: String(row?.local_id) };
       const overlap = row?.status === "pending" ? styleOverlap(db, String(row.host_id), scope, String(row.text), suggestionId) : undefined;
       return {
         generation: this.generation,
         suggestion: row ? {
           id: String(row.id), revision: Number(row.revision), status: String(row.status), text: String(row.text),
-          origin: row.requested_scope ? "directive" : String(row.origin),
-          ...(row.requested_scope ? { requestedScope: row.requested_scope } : {}),
+          origin: row.requested_scope && row.occurrences === 1 ? "directive" : String(row.origin),
+          requestedScope,
           ...(overlap ? { overlap } : {}),
           occurrences: Number(row.occurrences), localKind: String(row.local_kind), savedScope: row.saved_scope === null ? null : String(row.saved_scope),
         } : null,
@@ -649,7 +679,7 @@ export class MemoryService {
       if (review) return review;
       const resolvedHash = hashOf(hostId, trimmed);
       const source = JSON.stringify({ format: "paseo-smem-auto", version: 3, verification: "timeline-card",
-        origin: row.directive ? "directive" : row.origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id,
+        origin: row.directive && row.occurrences === 1 ? "directive" : row.origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id,
         ...(row.directive ? { original: row.directive } : {}) });
       const status = this.saveAuto(hostId, scope, styleKey(trimmed) ? "style" : "preference", trimmed, normalizeOf(trimmed), source);
       db.prepare("UPDATE memory_suggestions SET status = 'saved', text = ?, resolved_hash = ?, saved_scope = ?, revision = revision + 1, resolved_at_ms = ? WHERE id = ?")

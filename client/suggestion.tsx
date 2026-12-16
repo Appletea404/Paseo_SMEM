@@ -15,7 +15,7 @@ type Notice = { tone: "success" | "warning" | "danger"; text: string };
 const ko = {
   loading: "기억 제안을 불러오는 중입니다.", unavailable: "사용할 수 없는 제안", retry: "다시 불러오기",
   loadError: "최신 상태를 불러오지 못했습니다.", error: "변경 사항을 확인하지 못했습니다.",
-  project: "이 프로젝트", workspace: "이 워크스페이스", host: "이 호스트 전체",
+  project: "이 프로젝트만", workspace: "이 워크스페이스만", host: "이 호스트의 모든 프로젝트",
   saved: "저장됨", duplicate: "이미 저장된 기억", dismissed: "건너뜀", muted: "다시 묻지 않음", expired: "만료됨",
   kept: "기존 스타일을 유지했습니다.", edit: "문구·범위 수정",
   invalid: "240자 이하 한 줄로, 경로·주소·이메일·비밀 정보·일회성 표현 없이 입력해 주세요.",
@@ -29,7 +29,7 @@ const ko = {
 const en: typeof ko = {
   loading: "Loading memory suggestion…", unavailable: "Suggestion unavailable", retry: "Retry",
   loadError: "Could not load the latest status.", error: "Could not confirm the change.",
-  project: "This project", workspace: "This workspace", host: "Entire host",
+  project: "This project only", workspace: "This workspace only", host: "All projects on this host",
   saved: "Saved", duplicate: "Already saved", dismissed: "Skipped", muted: "Muted", expired: "Expired",
   kept: "Kept current style", edit: "Edit text or scope",
   invalid: "Use one line of up to 240 characters. Omit paths, addresses, emails, secrets and one-off wording.",
@@ -56,7 +56,7 @@ function Suggestion({ theme, layout, item }: CardProps) {
   const [loaded, setLoaded] = useState<Loaded>();
   const [loadError, setLoadError] = useState<string>();
   const [draft, setDraft] = useState("");
-  const [scope, setScope] = useState<SavedScope>("local");
+  const [scope, setScope] = useState<SavedScope>("host");
   const [preview, setPreview] = useState<{ overlap: StyleOverlap; changed?: boolean }>();
   const [kept, setKept] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -78,7 +78,7 @@ function Suggestion({ theme, layout, item }: CardProps) {
       if (next.suggestion && !initialized.current) {
         initialized.current = true;
         setDraft(next.suggestion.text);
-        setScope(next.suggestion.requestedScope ?? "local");
+        setScope(next.suggestion.requestedScope ?? "host");
         setPreview(next.suggestion.overlap ? { overlap: next.suggestion.overlap } : undefined);
       }
     } catch (e) { if (current === request.current) setLoadError(String(e)); }
@@ -161,7 +161,7 @@ function Suggestion({ theme, layout, item }: CardProps) {
     </SettingRow>
     <SettingRow key="scope" theme={theme} compact={compact} title={t.scope}>
       <Segmented<SavedScope> theme={theme} value={scope} disabled={busy} onChange={setScope}
-        options={[{ value: "local", label: localLabel }, { value: "host", label: t.host }]} />
+        options={[{ value: "host", label: t.host }, { value: "local", label: localLabel }]} />
     </SettingRow>
     <SettingRow key="actions" theme={theme} compact={compact}>
       <Row>

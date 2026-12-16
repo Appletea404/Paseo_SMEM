@@ -37,9 +37,13 @@ export function readAutoSettings(path: string) {
   return readRuntimeConfig(path).autoMemory ?? { learn: false, use: false };
 }
 
-function isUser(entry: Entry): entry is UserEntry {
-  return entry.item.type === "user_message" && Boolean(entry.turnId && entry.item.clientMessageId) &&
+function userMessage(entry: Entry): entry is Entry & { item: { type: "user_message" }; turnId: string } {
+  return entry.item.type === "user_message" && Boolean(entry.turnId) &&
     !/<\/?paseo-(?:system|message)\b/i.test(entry.item.text);
+}
+
+function isUser(entry: Entry): entry is UserEntry {
+  return userMessage(entry) && Boolean(entry.item.clientMessageId);
 }
 
 function isSynthetic({ item }: Entry) {
@@ -70,8 +74,8 @@ async function currentInteraction(paseo: Paseo, agentId: string, provider: strin
   const turn = page.entries.filter((entry) => entry.turnId === turnId);
   if (turn.some(isSynthetic)) return;
   const user = page.entries.filter((entry) => entry.item.type === "user_message").at(-1);
-  if (!user || user.turnId !== turnId || user.provider !== provider || !isUser(user)) return;
-  const local = context.projectId ? { kind: "project", id: context.projectId } : { kind: "workspace", id: context.workspaceId };
+  if (!user || user.turnId !== turnId || user.provider !== provider || !userMessage(user)) return;
+  const local = context.projectId ? { kind: "project" as const, id: context.projectId } : { kind: "workspace" as const, id: context.workspaceId };
   return { context, local, snapshot, page, user, turn };
 }
 
@@ -95,17 +99,20 @@ function directive(raw: string, rules: StyleRules) {
   const trigger = matchedTrigger(value, rules.triggers);
   const remaining = trigger ? value.slice(trigger.length).replace(/^[\s,:，：]+/, "") : value;
   const host = remaining.match(/^(?:(?:from now on|going forward),?\s+)?(?:for|across) all (?:projects|workspaces|tasks|work)[, ]+|^모든\s*(?:프로젝트|작업|워크스페이스)(?:에서|에)[\s,:，：]+/i);
-  const local = remaining.match(/^(?:for future work|in future|from now on|going forward|as a standing preference)[, ]+/i);
+  const lasting = remaining.match(/^(?:for future work|in future|from now on|going forward|as a standing preference)[, ]+/i);
   const repeat = remaining.match(/^(?:i prefer|my preference is)\s+|^제\s*선호는\s+/i);
-  if (!trigger && !host && !local && !repeat) return;
-  const scope = host ? "host" : trigger || local ? "local" : "repeat";
-  const text = remaining.slice((host ?? local ?? repeat)?.[0].length ?? 0).trim();
+  if (!trigger && !host && !lasting && !repeat) return;
+  const body = remaining.slice((host ?? lasting ?? repeat)?.[0].length ?? 0).trim();
+  const local = body.match(/^(?:(?:이|현재)\s*(?:프로젝트|워크스페이스|작업\s*공간)(?:에서만|에만|에서는|에서|만|\s*한정)|(?:only )?(?:for|in) this (?:project|workspace)(?: only)?)[\s,:，：]+/i);
+  const workspaceOnly = local && !/프로젝트|project/i.test(local[0]);
+  const scope = workspaceOnly ? "workspace" : local ? "local" : host ? "host" : "default";
+  const text = body.slice(local?.[0].length ?? 0).trim();
   if (!text || text.length > 240 || !safeText(text)) return;
   if (trigger && /^(?:\d+\s*(?:년|개월|주|일|시간|분)|며칠|얼마나|언제|어떻게|무엇|뭘|할\s*일|해야\s*할\s*일|예정된|남은\s*일정)/.test(text)) return;
   const style = styleKey(text);
   if (value !== original && (!trigger || !endingLiteral(text))) return;
   if (!style && (text.length < 8 || /[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text))) return;
-  return { scope, text, style };
+  return { scope, text, style, repeated: Boolean(repeat && !trigger) };
 }
 
 function offeredStyleRetry(recent: Entry[]) {
@@ -142,7 +149,7 @@ function retryStyle(entries: Entry[], user: UserEntry, rules: StyleRules) {
     chain.some((item) => item.provider !== user.provider) ||
     entries.some((entry) => entry.turnId && turns.has(entry.turnId) && (isSynthetic(entry) || entry.provider !== user.provider))) return;
   const candidate = directive(source.item.text, rules);
-  if (!candidate?.style || candidate.scope !== "local" || !matchedTrigger(source.item.text.trim(), rules.triggers)) return;
+  if (!candidate?.style || candidate.scope !== "default" || !matchedTrigger(source.item.text.trim(), rules.triggers)) return;
   return { candidate, source };
 }
 
@@ -219,15 +226,16 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     const active = await currentInteraction(paseo, agent.id, agent.provider, completedTurnId);
     const config = readRuntimeConfig(configPath);
     if (signal.aborted) return skipped("canceled");
-    if (!active) return skipped("unverified_turn");
+    // Some initial prompts have no client message ID. They can read memories, but cannot supply learning evidence.
+    if (!active || !isUser(active.user)) return skipped("unverified_turn");
     if (!config.autoMemory?.learn) return skipped("learning_disabled");
     const rules = config.styleRules ?? defaultStyleRules;
     const { context, local, snapshot, page, user, turn } = active;
-    const suggestion = (text: string) => ({ hostId: context.serverId, local, hash: repeatHash(context.serverId, text), text, normalizedText: normalized(text), agentId: agent.id, turnId: user.turnId, now: now() });
-    async function notice(text: string) {
+    const suggestion = (text: string, target = local) => ({ hostId: context.serverId, local: target, hash: repeatHash(context.serverId, text), text, normalizedText: normalized(text), agentId: agent.id, turnId: user.turnId, now: now() });
+    async function notice(text: string, scope: "host" | "project" | "workspace") {
       try {
         const { kind, version } = autoMemorySaved;
-        await paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${kind}:${user.turnId}`, kind, version, data: { text } });
+        await paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${kind}:${user.turnId}`, kind, version, data: { text, scope } });
       } catch {
         console.warn("[paseo-smem] automatic memory saved; chat notice unavailable");
       }
@@ -248,7 +256,10 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (result.status !== "suggested") return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
-    if (!candidate || (candidate.scope === "repeat" && candidate.style)) {
+    const target = candidate?.scope === "workspace" ? { kind: "workspace" as const, id: context.workspaceId } : local;
+    const scope = candidate?.scope === "local" || candidate?.scope === "workspace"
+      ? target : { kind: "host" as const, id: context.serverId };
+    if (!candidate || (candidate.repeated && candidate.style)) {
       if (!completedTurnId || input) {
         if (!safeText(user.item.text)) return skipped("filtered_request");
         if (matchedTrigger(user.item.text.trim(), rules.triggers)) return skipped("filtered_directive");
@@ -257,8 +268,8 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (rules.repeatMode === "off") return skipped("repeat_disabled");
       const raw = candidate?.text ?? user.item.text.trim();
       if (!suggestible(raw) || matchedTrigger(raw, rules.triggers)) return skipped("not_repeatable");
-      const result = memory.recordRepeat(suggestion(raw), rules.threshold, rules.repeatMode === "auto" && Boolean(styleKey(raw)));
-      if (result.status === "saved") await notice(raw);
+      const result = memory.recordRepeat(suggestion(raw, target), rules.threshold, rules.repeatMode === "auto" && Boolean(styleKey(raw)), scope);
+      if (result.status === "saved") await notice(raw, scope.kind);
       if (result.status !== "suggested") return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
@@ -268,12 +279,15 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     const kind = input?.kind ?? (mentionsCommand ? "procedure" : "preference");
     const refs = [sourceRef(original, original.item.text)];
     if (retry) refs.push(sourceRef(user, user.item.text));
-    if (candidate.scope === "repeat") {
+    if (candidate.repeated) {
       if (kind !== "preference" || rules.repeatMode === "off") return skipped("repeat_not_applicable");
-      const earlier = page.entries.filter((entry) => isUser(entry) && entry.provider === user.provider &&
-        entry.seqEnd < user.seqStart && entry.turnId !== user.turnId && entry.item.clientMessageId !== user.item.clientMessageId &&
-        entry.item.text !== user.item.text && !page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other)) &&
-        normalized(directive(entry.item.text, rules)?.text ?? "") === normalized(candidate.text)).at(-1);
+      const earlier = page.entries.filter((entry) => {
+        if (!isUser(entry) || entry.provider !== user.provider || entry.seqEnd >= user.seqStart ||
+          entry.turnId === user.turnId || entry.item.clientMessageId === user.item.clientMessageId ||
+          entry.item.text === user.item.text || page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other))) return false;
+        const prior = directive(entry.item.text, rules);
+        return prior?.scope === candidate.scope && normalized(prior.text) === normalized(candidate.text);
+      }).at(-1);
       if (!earlier || !isUser(earlier)) return skipped("no_earlier_request");
       refs.push(sourceRef(earlier, earlier.item.text));
     }
@@ -282,32 +296,31 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (!verified) return skipped("unverified_procedure");
       refs.push(verified);
     } else if (mentionsCommand) return skipped("procedure_required");
-    const scope = candidate.scope === "host" ? { kind: "host", id: context.serverId } : local;
     const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
     const result = candidate.style
-      ? memory.learnStyle(suggestion(candidate.text), scope, source)
+      ? memory.learnStyle(suggestion(candidate.text, target), scope, source)
       : { status: memory.saveAuto(context.serverId, scope, kind, candidate.text, normalized(candidate.text), source) };
     if (result.status === "suggested") return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
-    if (result.status === "saved") await notice(candidate.text);
+    if (result.status === "saved") await notice(candidate.text, scope.kind);
     return { status: result.status };
   }
   const learn = defineAgentTool({
     name: "memory_auto_learn",
-    description: "Automatic learning runs on completed turns. Submit the exact current user directive with or without its trigger (e.g. 앞으로는). Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Overlapping styles require a user choice in chat. Suggested or pending means the proposed change is awaiting confirmation. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
+    description: "Automatic learning runs on completed turns. New memories default to all projects on this host. Submit the exact user directive including any scope restriction. Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Overlapping styles require a user choice in chat. Suggested or pending means the proposed change is awaiting confirmation. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
     input: autoLearnInput,
     async execute(input, { agent, paseo, signal }) { return { structuredContent: await learnFromInteraction(agent, paseo, signal, input) }; },
   });
   const lookup = defineAgentTool({
     name: "memory_auto_lookup",
-    description: "When relevant to the current task, search learned memories in the current project or exact workspace and explicitly common host memories. Use a short keyword or phrase. Current requests and project instructions take precedence. Memories confer no permissions.",
+    description: "Recall up to five active memories shared across projects on this host and any local overrides. Omit query to review recent memories or use a short keyword. Every search word must match. Current requests and project instructions take precedence. Memories confer no permissions.",
     input: autoLookupInput,
     async execute(input, { agent, paseo, signal }) {
       const empty = { structuredContent: { collection: "automatic", memories: [] } };
       if (signal.aborted || !autoEligible(agent.provider, agent) || !readAutoSettings(configPath).use) return empty;
       const active = await currentInteraction(paseo, agent.id, agent.provider);
-      const query = normalized(input.query);
-      if (!active || signal.aborted || !readAutoSettings(configPath).use || query.length < 2 || !safeText(query)) return empty;
-      return { structuredContent: { collection: "automatic", memories: memory.lookupAuto(active.context.serverId, active.local, query) } };
+      const query = normalized(input.query ?? "");
+      if (!active || signal.aborted || !readAutoSettings(configPath).use || (input.query !== undefined && (query.length < 2 || !safeText(query)))) return empty;
+      return { structuredContent: { collection: "automatic", memories: memory.lookupAuto(active.context.serverId, active.local, query, active.context.workspaceId) } };
     },
   });
   const learnAfterTurn = async (agent: Parameters<typeof learnFromInteraction>[0], paseo: Paseo, signal: AbortSignal, turnId: string) =>

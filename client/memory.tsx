@@ -19,9 +19,9 @@ const ko = {
   autoLoading: "자동 기억 설정을 불러오는 중입니다.",
   autoFailed: "자동 기억 설정을 처리하지 못했습니다.",
   autoLearn: "자동 학습",
-  autoLearnHint: "대화가 끝나면 지속적인 요청과 검증된 절차를 기억합니다.",
+  autoLearnHint: "새 기억은 기본적으로 이 호스트의 모든 프로젝트에서 공유합니다. 범위를 제한하려면 ‘앞으로 이 프로젝트에서만’으로 요청을 시작해 주세요.",
   autoUse: "자동 재사용",
-  autoUseHint: "대화를 시작하거나 에이전트를 다시 불러올 때 지원되는 제공자에 스타일을 최대 5개 전달합니다. 필요한 기억은 별도로 검색합니다.",
+  autoUseHint: "대화를 시작하거나 에이전트를 다시 불러올 때 답변 스타일 최대 5개와 작업 선호·절차 합계 최대 5개를 전달합니다. 나머지는 검색할 수 있습니다.",
 };
 
 const en: typeof ko = {
@@ -36,9 +36,9 @@ const en: typeof ko = {
   autoLoading: "Loading automatic memory settings.",
   autoFailed: "Automatic memory settings could not be processed.",
   autoLearn: "Automatic learning",
-  autoLearnHint: "Saves clear lasting directives and verified procedures from top-level conversations.",
+  autoLearnHint: "New memories are shared across projects on this host by default. To limit a request, start with “From now on, in this project only” followed by a comma.",
   autoUse: "Automatic reuse",
-  autoUseHint: "Supported providers receive up to five styles when you start or reopen a conversation. Agents can look up other memories as needed.",
+  autoUseHint: "When you start or reopen a conversation, supported providers receive up to five styles and five preferences or procedures. Agents can search for more.",
 };
 
 const dictionaries = { ko, en };

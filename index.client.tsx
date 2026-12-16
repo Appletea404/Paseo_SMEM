@@ -7,6 +7,7 @@ import { MemorySuggestionCard } from "./client/suggestion.tsx";
 import { autoMemorySaved, autoMemorySavedV1, memorySuggestionItem } from "./shared/contracts.ts";
 
 const savedLabel = "장기기억에 저장했습니다.";
+const savedScope = { host: "이 호스트의 모든 프로젝트", project: "이 프로젝트만", workspace: "이 워크스페이스만" };
 
 export default function contribute(client: PluginClientContext) {
   client.addComposerPillItem({ id: "attach-agent", title: "에이전트 연결", Component: AttachAgentPill });
@@ -21,7 +22,7 @@ export default function contribute(client: PluginClientContext) {
   client.addTimelineRenderer({
     ...autoMemorySaved,
     Component: ({ theme, item }) => <View style={{ paddingVertical: 4 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{savedLabel}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{savedLabel}{item.data.scope && ` · ${savedScope[item.data.scope]}`}</Text>
       <Text style={{ color: theme.colors.foreground }}>{item.data.text}</Text>
     </View>,
   });

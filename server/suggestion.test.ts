@@ -107,7 +107,7 @@ for (const [provider, text] of [["claude", "존댓말로 짧게 답해줘"], ["c
     assert.deepEqual(Object.keys(posted!.data), ["suggestionId"]);
     assert.equal(posted!.id, `memory-suggestion:${posted!.data.suggestionId}`);
     const { suggestion } = f.card();
-    assert.deepEqual({ ...suggestion, id: undefined, revision: undefined }, { id: undefined, revision: undefined, status: "pending", text, origin: "repeat", occurrences: 3, localKind: "project", savedScope: null });
+    assert.deepEqual({ ...suggestion, id: undefined, revision: undefined }, { id: undefined, revision: undefined, status: "pending", text, origin: "repeat", occurrences: 3, localKind: "project", requestedScope: "host", savedScope: null });
     assert.deepEqual(f.query("SELECT count(*) AS n FROM auto_memories")[0]!.n, 0);
   });
 }
@@ -121,6 +121,22 @@ test("punctuation and spacing share one key while separate projects never add up
   assert.equal(f.state.cards.length, 1);
   await f.repeat("Use the workspace layout notes.", 3, { projectId: null, workspaceId: "workspace-z" });
   assert.equal(f.card().suggestion.localKind, "workspace");
+});
+
+test("default and explicitly local repetitions have separate evidence and card scopes", async (t) => {
+  const f = fixture(t);
+  await f.repeat("제 선호는 이 프로젝트에서만 표로 정리해줘", 2);
+  await f.repeat("표로 정리해줘", 1);
+  assert.equal(f.state.cards.length, 0);
+  await f.repeat("제 선호는 이 프로젝트에서만 표로 정리해줘", 1);
+  const local = f.card().suggestion;
+  assert.deepEqual([local.requestedScope, local.origin, local.occurrences], ["local", "repeat", 3]);
+  await f.repeat("표로 정리해줘", 2);
+  const { suggestion, generation } = f.card();
+  assert.deepEqual([suggestion.requestedScope, suggestion.origin, suggestion.occurrences], ["host", "repeat", 3]);
+  assert.equal(f.resolve({ action: "save", generation, suggestionId: suggestion.id, revision: suggestion.revision,
+    scope: suggestion.requestedScope, text: suggestion.text }).status, "saved");
+  assert.deepEqual(f.query("SELECT scope_kind, scope_id FROM auto_memories"), [{ scope_kind: "host", scope_id: "host-a" }]);
 });
 
 test("a re-run hook for the same turn counts once and stored occurrences hold no request text", async (t) => {
@@ -218,7 +234,8 @@ test("a second provider can act on the same pending change once without expiring
   assert.equal(f.state.cards[1]?.data.suggestionId, first.suggestion.id);
   assert.deepEqual(f.query("SELECT text FROM auto_memories"), [{ text: "존댓말로" }]);
   const { generation, suggestion } = f.card();
-  const choice = { action: "save", generation, suggestionId: suggestion.id, revision: suggestion.revision, scope: "local",
+  assert.equal(suggestion.requestedScope, "host");
+  const choice = { action: "save", generation, suggestionId: suggestion.id, revision: suggestion.revision, scope: suggestion.requestedScope,
     text: suggestion.text, overlapToken: suggestion.overlap.token };
   assert.equal(f.resolve(choice).status, "saved");
   assert.equal(f.resolve(choice).status, "conflict");
@@ -268,7 +285,7 @@ test("English styles keep their existing mute hashes and compare against Korean 
   await a.complete("From now on, reply briefly.");
   assert.equal(f.state.cards.length, 1);
   await a.complete("앞으로 자세히");
-  assert.deepEqual(f.card().suggestion.overlap.existing, [{ text: "짧게", scope: "project", groups: ["length"] }]);
+  assert.deepEqual(f.card().suggestion.overlap.existing, [{ text: "짧게", scope: "host", groups: ["length"] }]);
 });
 
 test("an existing automatic memory is kept unchanged and reported as a duplicate", async (t) => {
@@ -327,6 +344,7 @@ test("agent suggestions need an earlier user turn, stay unsaved and respect turn
   assert.equal(await agent.suggest("답변은 존댓말로 짧게 작성", { kind: "procedure" }), "skipped");
   assert.equal(await agent.suggest("답변은 존댓말로 짧게 작성", { turnId: "turn-x" }), "suggested");
   assert.deepEqual([f.card().suggestion.origin, f.card().suggestion.occurrences], ["agent", 1]);
+  assert.equal(f.card().suggestion.requestedScope, "host");
   assert.deepEqual(f.query("SELECT count(*) AS n FROM auto_memories")[0]!.n, 0);
   const repeated = f.session("agent-a");
   await f.repeat("존댓말로 짧게 답해줘", 2);
