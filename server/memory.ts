@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { candidateSchema, proposalSchema, type StyleOverlap } from "../shared/contracts.ts";
 import { normalized, repeatKey, safeText } from "./auto-memory.ts";
+import { initRecapSchema } from "./recaps.ts";
 import { endingLiteral, styleGroups, styleKey } from "./style.ts";
 import { sameContext, scopeId } from "./context.ts";
 import type { z } from "zod";
@@ -265,6 +266,7 @@ export class MemoryService {
         const existing = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('memories_fts', 'auto_memories_fts')").all().map((row) => row.name));
         db.exec(ftsIndex("memories", "text") + ftsIndex("auto_memories", "normalized"));
         for (const fts of ["memories_fts", "auto_memories_fts"]) if (!existing.has(fts)) db.exec(`INSERT INTO ${fts}(${fts}) VALUES ('rebuild')`);
+        initRecapSchema(db);
         db.exec("COMMIT");
       } catch (error) { db.exec("ROLLBACK"); throw error; }
       journalMode = String(db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode);
@@ -726,6 +728,9 @@ export class MemoryService {
       db.prepare("DELETE FROM repeat_occurrences WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND hash IN (?, ?)").run(hostId, local.kind, local.id, String(row.hash), resolvedHash);
       return { status: status === "saved" ? "saved" as const : "duplicate" as const };
     });
+  }
+  database() {
+    return this.db ? { db: this.db, generation: this.generation } : undefined;
   }
   close() { this.db?.close(); }
   private connected() {

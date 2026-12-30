@@ -8,6 +8,7 @@ import { DatabaseSettings, type Language } from "./memory.tsx";
 import { StyleRuleEditor } from "./style-rules.tsx";
 import { StyleComparison } from "./style-comparison.tsx";
 import { AgentSettings, SettingsFeedback } from "./agent-settings.tsx";
+import { RecapSettingsSection } from "./recap-settings.tsx";
 import { preferences } from "../shared/agents.ts";
 
 type PaseoApi = PluginPaseoApi;
@@ -16,7 +17,7 @@ type Status = z.output<typeof memoryStatus.output>;
 type SearchResult = z.output<typeof memorySearch.output>;
 type Managed = SearchResult["memories"][number];
 type Kind = Managed["kind"] | "style";
-type Page = "rules" | "memories" | "agents" | "connection";
+type Page = "rules" | "memories" | "recaps" | "agents" | "connection";
 type ScopeKind = "host" | "project" | "workspace";
 type ScopeFilter = { kind: ScopeKind; id?: string } | undefined;
 type Target = { id: string; name: string };
@@ -36,7 +37,7 @@ const successOutcomes = new Set<Outcome>(["updated", "restored", "deleted", "cre
 
 const ko = {
   sections: { title: "장기기억과 에이전트", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
-  pages: { rules: "저장 규칙", memories: "저장된 기억", agents: "에이전트 연결", connection: "DB·안내" },
+  pages: { rules: "저장 규칙", memories: "저장된 기억", recaps: "작업 요약", agents: "에이전트 연결", connection: "DB·안내" },
   connect: "기억을 저장하려면 먼저 ‘DB·안내’에서 데이터베이스를 열어 주세요.",
   paused: "자동 학습이 꺼져 있습니다. 규칙을 적용하려면 위에서 자동 학습을 켜 주세요.",
   empty: "저장된 스타일이 없습니다. ‘저장 규칙’에 등록한 말머리로 답변 방식을 요청해 보세요.",
@@ -104,7 +105,7 @@ const ko = {
 
 const en: typeof ko = {
   sections: { title: "Memory & agents", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory" },
-  pages: { rules: "Rules", memories: "Memories", agents: "Agents", connection: "Setup & help" },
+  pages: { rules: "Rules", memories: "Memories", recaps: "Recaps", agents: "Agents", connection: "Setup & help" },
   connect: "Open a database in Setup & help to save memories.",
   paused: "Learning is off. Turn it on above to use these rules.",
   empty: "No styles saved yet. Start a request with a phrase from Rules to set a response style.",
@@ -245,7 +246,7 @@ function StatusDetails({ theme, compact, status, t, selections }: { theme: Theme
 function SettingsTabs({ theme, compact, labels, page, disabled, select }: {
   theme: Theme; compact: boolean; labels: Dictionary["pages"]; page: Page; disabled: boolean; select: (page: Page) => void;
 }) {
-  const rows: Page[][] = compact ? [["rules", "memories"], ["agents", "connection"]] : [["rules", "memories", "agents", "connection"]];
+  const rows: Page[][] = compact ? [["rules", "memories", "recaps"], ["agents", "connection"]] : [["rules", "memories", "recaps", "agents", "connection"]];
   const { colors } = theme;
   return <View accessibilityRole="tablist" style={{ backgroundColor: colors.surface2, padding: 4, gap: 4, borderRadius: 10 }}>
     {rows.map((row) => <View key={row[0]} style={{ flexDirection: "row", gap: 4 }}>
@@ -334,8 +335,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }, [paseo]);
   useEffect(() => { void refreshStatus(); }, [refreshStatus]);
   useEffect(() => {
-    if (page !== "memories") return;
-    void refreshList(kindRef.current, appliedRef.current, scopeRef.current);
+    if (page !== "memories" && page !== "recaps") return;
+    if (page === "memories") void refreshList(kindRef.current, appliedRef.current, scopeRef.current);
     void loadDirectory();
   }, [page, refreshList, loadDirectory]);
 
@@ -459,6 +460,10 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       {status && !status.connected && (page === "memories" || page === "rules") && <Banner theme={theme} tone="warning" text={t.connect} />}
     </View>
     {page === "agents" && <AgentSettings theme={theme} compact={compact} settings={settings} />}
+    {page === "recaps" && <RecapSettingsSection theme={theme} compact={compact} language={language}
+      connected={Boolean(status?.connected)}
+      projectNames={Object.fromEntries(directory.projects.map((item) => [item.id, item.name]))}
+      workspaceNames={Object.fromEntries(directory.workspaces.map((item) => [item.id, item.name]))} />}
     <View style={{ display: page === "rules" ? "flex" : "none", gap }}>
       <Section theme={theme} title={t.sections.automatic}>
         <DatabaseSettings theme={theme} layout={{ ...layout, compact }} section="automatic" language={language} onChanged={() => void refreshStatus()} />

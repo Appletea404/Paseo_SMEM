@@ -4,11 +4,13 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { autoSettingsSchema, styleRulesSchema } from "../shared/contracts.ts";
+import { recapSettingsSchema } from "../shared/recaps.ts";
 
 const absolutePath = z.string().refine(isAbsolute, "An absolute path is required.");
 const configSchema = z.object({
   databasePath: absolutePath.optional(), weeklyProjectRoot: absolutePath.optional(),
   autoMemory: autoSettingsSchema.optional(), styleRules: styleRulesSchema.optional(),
+  recaps: recapSettingsSchema.optional(),
 }).strict();
 type RuntimeConfig = z.infer<typeof configSchema>;
 

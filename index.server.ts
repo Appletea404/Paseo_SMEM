@@ -7,6 +7,8 @@ import { actualNativeStatusSchema, autoSettings, defaultStyleRules, getProposal,
 import { autoSessionEligible, autoTools, isChildSession, normalized, readAutoSettings, repeatHash, safeText, supportsAutoTools } from "./server/auto-memory.ts";
 import { MemoryService, verificationOf } from "./server/memory.ts";
 import { registerAgents } from "./server/attach-existing.ts";
+import { registerRecaps } from "./server/recaps.ts";
+import { RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE } from "./shared/recaps.ts";
 import { findSource, sameContext, scopeId, session, sources } from "./server/context.ts";
 import { NativeReview } from "./server/native.ts";
 import { readRuntimeConfig, runtimeConfigPath, writeRuntimeConfig } from "./server/runtime.ts";
@@ -31,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
 export function contributeMemory(server: PluginServerContext, configPath: string, now: () => number = Date.now) {
   const memory = new MemoryService();
   const automatic = autoTools(memory, configPath, now);
+  const recaps = registerRecaps(server, () => memory.database(), configPath, now);
   let lastError: string | null = null;
   try {
     const { databasePath } = readRuntimeConfig(configPath);
@@ -115,6 +118,9 @@ export function contributeMemory(server: PluginServerContext, configPath: string
     const result = { ...request, tools: [...request.tools] } as typeof request & { parentAgentId?: string | null; internal?: boolean };
     const handle = environment.paseo.agents.ref(request.agentId);
     const cached = handle.current?.();
+    if (request.labels?.[RECAP_HELPER_LABEL] === RECAP_HELPER_PURPOSE || cached?.labels?.[RECAP_HELPER_LABEL] === RECAP_HELPER_PURPOSE) {
+      return result;
+    }
     const child = isChildSession(result) || Boolean(cached && isChildSession(cached));
     if (!child && canAttach(propose.name)) result.tools.push(propose);
     if (canAttach(lookup.name)) result.tools.push(lookup);
@@ -151,6 +157,16 @@ export function contributeMemory(server: PluginServerContext, configPath: string
             result.tools.push(automatic.learn);
             instructions.push("When the user gives an explicit standing preference (for example with triggers like '앞으로' or 'From now on'), rewrite it into one clear, concise instruction (up to 240 characters, keeping any quoted literal phrases and omitting scope prefixes) and call memory_auto_learn with kind: 'preference' and suggest: true to show an editable confirmation card. Leave recognized response styles (e.g., formality, language, length, sentence endings) and backticked test procedures to automatic handling.");
             if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may also call memory_auto_learn with kind: 'preference' and suggest: true to show an editable confirmation card instead of saving directly.");
+          }
+        }
+        if (supported && config.recaps?.enabled) {
+          if (canAttach(recaps.lookup.name)) {
+            result.tools.push(recaps.lookup);
+            instructions.push("When you need past work context or decisions from earlier sessions in this project, call memory_recap_lookup. Session recaps are opt-in and never injected automatically.");
+          }
+          if (canAttach(recaps.save.name)) {
+            result.tools.push(recaps.save);
+            instructions.push("Only when the user explicitly asks to summarize or save a session recap (such as /recap), call memory_recap_save with a concise summary omitting secrets.");
           }
         }
         if (canPrompt && instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join("\n")];

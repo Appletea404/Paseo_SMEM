@@ -63,6 +63,16 @@ In **Rules → Style rules**, set the phrases that trigger learning on the first
 
 When a new style overlaps an existing one, the saved style stays in effect until you choose between them on the comparison card. Select **Save rules** after changing the settings.
 
+## Session recaps (Opt-in)
+
+You can save **work-context recaps for selected conversations** in a table separate from standing memories. This feature is off by default and activates only when you turn it on in the **Recaps** tab.
+
+- **Minimal token and latency impact:** Session recaps are never injected automatically into a new conversation’s system prompt. Agents retrieve up to five matching recaps for the current project (or workspace when there is no project) only on demand via `memory_recap_lookup`.
+- **Two ways to save:**
+  - Select **Recap & Archive** above the composer to generate an editable draft with zero extra LLM calls (from recent requests, touched files, and the latest outcome), then choose **Save & Archive** or **Save only**.
+  - Select **Generate with AI** in the popover to run a tool-restricted background helper via a subscription CLI already signed into Paseo (`Claude`, `Codex`, `OMP`, `Antigravity`) with no separate API key (custom CLI model and minimal thinking can be configured in Settings), or run `/recap` to ask the active agent directly.
+- **Automatic retention:** Recaps older than your selected retention period (30, 60, or 90 days) are removed automatically.
+
 ## Attach an existing agent
 
 This works without a memory database. In **Agents**, enable **Allow attaching existing agents**.
@@ -103,6 +113,8 @@ The plugin checks eligible completed turns without making an extra model call. R
 | `memory_auto_learn` | Checks the user’s directive against the current turn. An agent can use `suggest: true` to refine an explicit general preference or a repeated preference phrased differently into an editable confirmation card. |
 | `memory_lookup` | Searches approved memories in the requested host, project, or current workspace scopes. Returns 20 by default, up to 50. |
 | `memory_propose` | After a correction or explicit request, Claude Code and Codex can propose a memory for review through native questions. |
+| `memory_recap_lookup` | When **Session recaps** is enabled, searches up to five saved recaps for the current project or workspace on demand. |
+| `memory_recap_save` | When **Session recaps** is enabled and explicitly requested (such as `/recap`), saves a concise work-context recap for the current conversation. |
 
 For proposals, use `sources` to find the user message, then `propose` with its locator. Review the wording and scope in the native question. Check `status` after the response and confirm a save only when the result is `committed`. Reloading discards pending proposals.
 
