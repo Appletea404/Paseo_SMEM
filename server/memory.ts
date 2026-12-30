@@ -183,6 +183,12 @@ function sourceTurn(source: SQLOutputValue | undefined) {
   } catch { /* Older memories may have plain-text sources. */ }
 }
 
+function isStyleDirective(source: SQLOutputValue | undefined) {
+  if (typeof source !== "string") return false;
+  try { return JSON.parse(source)?.directiveKind !== "preference"; }
+  catch { return true; }
+}
+
 function insertSuggestion(db: DatabaseSync, origin: "repeat" | "agent", occurrences: number, { hostId, local, hash, text, agentId, turnId, now }: SuggestionCandidate) {
   const id = randomUUID();
   try {
@@ -364,6 +370,33 @@ export class MemoryService {
         .get(hostId, candidate.local.kind, candidate.local.id, review.hash);
       if (pending?.agent_id === agentId) return { status: "pending" as const };
       const id = pending ? String(pending.id) : insertSuggestion(db, "repeat", 1, review);
+      if (!id) return { status: "pending" as const };
+      const linked = db.prepare(`INSERT INTO memory_style_reviews (suggestion_id, agent_id, turn_id, requested_scope, source)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT (suggestion_id, agent_id) DO NOTHING`).run(id, agentId, turnId, requested, source);
+      if (!linked.changes) return { status: "pending" as const };
+      return { status: "suggested" as const, id, dbPath: this.dbPath };
+    });
+  }
+  proposeDirective(candidate: SuggestionCandidate, scope: AutoScope, source: string, refined: boolean) {
+    if (!this.db) return { status: "unavailable" as const };
+    const { hostId, text, normalizedText, now, agentId, turnId } = candidate;
+    return this.transaction("BEGIN IMMEDIATE", (db) => {
+      sweepSuggestions(db, now);
+      const prior = db.prepare(`SELECT status FROM memory_suggestions WHERE agent_id = ? AND turn_id = ?
+        UNION ALL SELECT s.status FROM memory_style_reviews r JOIN memory_suggestions s ON s.id = r.suggestion_id
+        WHERE r.agent_id = ? AND r.turn_id = ?`).get(agentId, turnId, agentId, turnId);
+      if (prior) return { status: prior.status === "pending" ? "pending" as const : "duplicate" as const };
+      const match = styleKey(text) && sameStyle(db, hostId, scope, text);
+      if (match && !previousStyles(db, hostId, scope).has(Number(match.rowid))) return { status: "duplicate" as const };
+      if (db.prepare(`SELECT 1 FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND normalized = ?`)
+        .get(hostId, scope.kind, scope.id, normalizedText)) return { status: "duplicate" as const };
+      const requested = scope.kind === "host" ? "host" : "local";
+      const review = requested === "host" ? { ...candidate, hash: sourceHash(`host:${candidate.hash}`) } : candidate;
+      const pending = db.prepare(`SELECT id, agent_id FROM memory_suggestions WHERE host_id = ? AND local_kind = ?
+        AND local_id = ? AND hash = ? AND status = 'pending'`)
+        .get(hostId, candidate.local.kind, candidate.local.id, review.hash);
+      if (pending?.agent_id === agentId) return { status: "pending" as const };
+      const id = pending ? String(pending.id) : insertSuggestion(db, refined ? "agent" : "repeat", 1, review);
       if (!id) return { status: "pending" as const };
       const linked = db.prepare(`INSERT INTO memory_style_reviews (suggestion_id, agent_id, turn_id, requested_scope, source)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT (suggestion_id, agent_id) DO NOTHING`).run(id, agentId, turnId, requested, source);
@@ -606,7 +639,8 @@ export class MemoryService {
     return this.transaction("BEGIN IMMEDIATE", (db) => {
       sweepSuggestions(db, candidate.now);
       if (isSuppressed(db, candidate)) return { status: "duplicate" as const };
-      const perSession = Number(db.prepare("SELECT count(*) AS n FROM memory_suggestions WHERE agent_id = ? AND origin = 'agent'").get(candidate.agentId)?.n);
+      const perSession = Number(db.prepare(`SELECT count(*) AS n FROM memory_suggestions s WHERE s.agent_id = ? AND s.origin = 'agent'
+        AND NOT EXISTS (SELECT 1 FROM memory_style_reviews r WHERE r.suggestion_id = s.id)`).get(candidate.agentId)?.n);
       if (pendingCount(db, candidate.hostId) >= MAX_PENDING_PER_HOST || perSession >= MAX_AGENT_SUGGESTIONS_PER_SESSION) return { status: "limited" as const };
       const id = insertSuggestion(db, "agent", 1, candidate);
       return id ? { status: "suggested" as const, id, dbPath: this.dbPath } : { status: "limited" as const };
@@ -631,18 +665,21 @@ export class MemoryService {
     if (!this.db) return { generation: null, suggestion: null };
     return this.transaction("BEGIN IMMEDIATE", (db) => {
       sweepSuggestions(db, now);
-      const row = db.prepare(`SELECT s.*, r.requested_scope FROM memory_suggestions s
+      const row = db.prepare(`SELECT s.*, r.requested_scope, r.source AS directive FROM memory_suggestions s
         LEFT JOIN memory_style_reviews r ON r.suggestion_id = s.id AND r.agent_id = s.agent_id WHERE s.id = ?`).get(suggestionId);
       const requestedScope = row?.requested_scope === "local" ? "local" : "host";
       const scope = requestedScope === "host" ? { kind: "host", id: String(row?.host_id) }
         : { kind: String(row?.local_kind), id: String(row?.local_id) };
       const overlap = row?.status === "pending" ? styleOverlap(db, String(row.host_id), scope, String(row.text), suggestionId) : undefined;
+      const isDirective = Boolean(row?.requested_scope) && Number(row?.occurrences) === 1;
+      const styleReview = isDirective && isStyleDirective(row?.directive);
       return {
         generation: this.generation,
         suggestion: row ? {
           id: String(row.id), revision: Number(row.revision), status: String(row.status), text: String(row.text),
-          origin: row.requested_scope && row.occurrences === 1 ? "directive" : String(row.origin),
+          origin: isDirective ? (row.origin === "agent" ? "directive-agent" : "directive") : String(row.origin),
           requestedScope,
+          ...(styleReview ? { styleReview: true } : {}),
           ...(overlap ? { overlap } : {}),
           occurrences: Number(row.occurrences), localKind: String(row.local_kind), savedScope: row.saved_scope === null ? null : String(row.saved_scope),
         } : null,
@@ -678,8 +715,10 @@ export class MemoryService {
       const review = checkChoice(styleOverlap(db, hostId, scope, trimmed, input.suggestionId), input.overlapToken);
       if (review) return review;
       const resolvedHash = hashOf(hostId, trimmed);
+      const isDirective = Boolean(row.directive) && Number(row.occurrences) === 1;
+      const origin = isDirective ? (row.origin === "agent" ? "directive-agent" : "directive") : String(row.origin);
       const source = JSON.stringify({ format: "paseo-smem-auto", version: 3, verification: "timeline-card",
-        origin: row.directive && row.occurrences === 1 ? "directive" : row.origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id,
+        origin, suggestionId: row.id, agentId: row.agent_id, turnId: row.turn_id,
         ...(row.directive ? { original: row.directive } : {}) });
       const status = this.saveAuto(hostId, scope, styleKey(trimmed) ? "style" : "preference", trimmed, normalizeOf(trimmed), source);
       db.prepare("UPDATE memory_suggestions SET status = 'saved', text = ?, resolved_hash = ?, saved_scope = ?, revision = revision + 1, resolved_at_ms = ? WHERE id = ?")

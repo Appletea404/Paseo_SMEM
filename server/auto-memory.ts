@@ -171,6 +171,13 @@ function suggestible(raw: string) {
     !/^(?:go\s+(?:test|build|run|vet|fmt|mod)|make\s+(?:test|build|clean|all|install|-))/i.test(text);
 }
 
+function validDirectiveText(raw: string) {
+  const text = raw.trim();
+  if (!text || text.length > 240 || !safeText(text)) return false;
+  if (/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text)) return false;
+  return Boolean(styleKey(text)) || (text.length >= 8 && !/[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text));
+}
+
 function fingerprint(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -208,6 +215,14 @@ function verification(turn: Entry[], user: UserEntry, text: string, cwd: string)
 export function autoTools(memory: MemoryService, configPath: string, now: () => number = Date.now) {
   type CandidateInput = { kind: "preference" | "procedure"; text: string; suggest?: true };
   const skipped = (reason: string) => ({ status: "skipped" as const, reason });
+  const handledDirectiveTurns = new Set<string>();
+  const markHandledTurn = (key: string) => {
+    handledDirectiveTurns.add(key);
+    if (handledDirectiveTurns.size > 256) {
+      const oldest = handledDirectiveTurns.values().next().value;
+      if (oldest !== undefined) handledDirectiveTurns.delete(oldest);
+    }
+  };
   async function publishSuggestion(paseo: Paseo, agentId: string, id: string, dbPath: string | undefined) {
     try {
       const { kind, version } = memorySuggestionItem;
@@ -244,8 +259,11 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     const retry = !direct && input?.kind === "preference" && !input.suggest
       ? retryStyle(page.entries, user, rules) : undefined;
     const candidate = direct ?? retry?.candidate;
-    if (input?.suggest) {
-      if (input.kind !== "preference" || rules.repeatMode === "off" || candidate) return skipped("suggestion_not_applicable");
+    const target = candidate?.scope === "workspace" ? { kind: "workspace" as const, id: context.workspaceId } : local;
+    const scope = candidate?.scope === "local" || candidate?.scope === "workspace"
+      ? target : { kind: "host" as const, id: context.serverId };
+    if (input?.suggest && !candidate) {
+      if (input.kind !== "preference" || rules.repeatMode === "off") return skipped("suggestion_not_applicable");
       const candidateText = input.text.trim();
       if (!suggestible(candidateText) || styleKey(user.item.text)) return skipped("suggestion_filtered");
       const hasEarlierUserTurn = page.entries.some((entry) => isUser(entry) && entry.provider === user.provider &&
@@ -256,10 +274,8 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (result.status !== "suggested") return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
-    const target = candidate?.scope === "workspace" ? { kind: "workspace" as const, id: context.workspaceId } : local;
-    const scope = candidate?.scope === "local" || candidate?.scope === "workspace"
-      ? target : { kind: "host" as const, id: context.serverId };
     if (!candidate || (candidate.repeated && candidate.style)) {
+      if (input?.suggest) return skipped("suggestion_not_applicable");
       if (!completedTurnId || input) {
         if (!safeText(user.item.text)) return skipped("filtered_request");
         if (matchedTrigger(user.item.text.trim(), rules.triggers)) return skipped("filtered_directive");
@@ -274,9 +290,9 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
     const original = retry?.source ?? user;
-    if (input && candidate.text !== input.text && original.item.text.trim() !== input.text) return skipped("text_mismatch");
     const mentionsCommand = /`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(candidate.text);
     const kind = input?.kind ?? (mentionsCommand ? "procedure" : "preference");
+    if (input?.suggest && (candidate.style || kind !== "preference" || mentionsCommand)) return skipped("suggestion_not_applicable");
     const refs = [sourceRef(original, original.item.text)];
     if (retry) refs.push(sourceRef(user, user.item.text));
     if (candidate.repeated) {
@@ -291,6 +307,26 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (!earlier || !isUser(earlier)) return skipped("no_earlier_request");
       refs.push(sourceRef(earlier, earlier.item.text));
     }
+    if (!candidate.style && kind === "preference" && !mentionsCommand) {
+      const turnKey = JSON.stringify([agent.id, user.turnId]);
+      if (!input && handledDirectiveTurns.has(turnKey)) return { status: "duplicate" as const };
+      const submitted = input?.text.trim();
+      const isExactOriginal = submitted !== undefined && submitted === original.item.text.trim();
+      const proposedText = submitted === undefined || isExactOriginal ? candidate.text : submitted;
+      const refined = Boolean(input) && !isExactOriginal && normalized(proposedText) !== normalized(candidate.text);
+      if (input) {
+        if (!input.suggest && refined) return skipped("suggest_required");
+        if (/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(proposedText)) return skipped("procedure_required");
+        if (!validDirectiveText(proposedText)) return skipped("suggestion_filtered");
+      }
+      const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, directiveKind: "preference", agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
+      const draft = { ...suggestion(proposedText, target), hash: repeatHash(context.serverId, candidate.text) };
+      const result = memory.proposeDirective(draft, scope, source, refined);
+      if (input && result.status === "duplicate") markHandledTurn(turnKey);
+      if (result.status === "suggested") return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
+      return result.status === "unavailable" ? skipped("database_unavailable") : { status: result.status };
+    }
+    if (input && candidate.text !== input.text && original.item.text.trim() !== input.text) return skipped("text_mismatch");
     if (kind === "procedure") {
       const verified = verification(turn, user, candidate.text, snapshot.cwd);
       if (!verified) return skipped("unverified_procedure");
@@ -306,7 +342,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
   }
   const learn = defineAgentTool({
     name: "memory_auto_learn",
-    description: "Automatic learning runs on completed turns. New memories default to all projects on this host. Submit the exact user directive including any scope restriction. Keep literal punctuation. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Overlapping styles require a user choice in chat. Suggested or pending means the proposed change is awaiting confirmation. Verify saved or duplicate styles with memory_auto_lookup. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: preference only to offer an editable confirmation card for a request repeated in different wording.",
+    description: "For an explicit general preference directive (e.g. starting with '앞으로' or 'From now on'), rewrite it into one clear, concise rule (up to 240 characters, preserving quoted literal phrases and omitting scope phrases) and call with kind: 'preference' and suggest: true to post an editable confirmation card; scope is inferred from the user message. Recognized response styles (such as formality, language, length, or sentence endings) require the exact user directive or body with literal punctuation, and overlapping styles wait for a user choice on a comparison card. A confirmed retry of a recent style request must match its original text or body. Never infer a preference from a short confirmation alone. Procedures require one backticked test command and successful results this turn. Set suggest: true with kind: 'preference' also to offer an editable confirmation card for a request repeated in different wording. Suggested or pending means the proposed memory is awaiting user confirmation, not saved yet. Verify saved or duplicate memories with memory_auto_lookup.",
     input: autoLearnInput,
     async execute(input, { agent, paseo, signal }) { return { structuredContent: await learnFromInteraction(agent, paseo, signal, input) }; },
   });

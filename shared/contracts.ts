@@ -133,8 +133,8 @@ export const memorySuggestion = defineRpc({
     generation: z.string().nullable(),
     suggestion: z.object({
       id: z.string().uuid(), revision: z.number().int().positive(), status: z.enum(["pending", "saved", "dismissed", "muted", "expired"]), text: z.string(),
-      origin: z.enum(["repeat", "agent", "directive"]), occurrences: z.number().int().min(1), localKind: z.enum(["project", "workspace"]), savedScope: z.enum(["local", "host"]).nullable(),
-      requestedScope: z.enum(["local", "host"]).optional(), overlap: styleOverlapSchema.optional(),
+      origin: z.enum(["repeat", "agent", "directive", "directive-agent"]), occurrences: z.number().int().min(1), localKind: z.enum(["project", "workspace"]), savedScope: z.enum(["local", "host"]).nullable(),
+      requestedScope: z.enum(["local", "host"]).optional(), styleReview: z.boolean().optional(), overlap: styleOverlapSchema.optional(),
     }).nullable(),
   }),
 });

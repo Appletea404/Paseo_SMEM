@@ -21,6 +21,7 @@ const ko = {
   invalid: "240자 이하 한 줄로, 경로·주소·이메일·비밀 정보·일회성 표현 없이 입력해 주세요.",
   conflict: "기억이나 DB가 바뀌었습니다. 최신 내용을 다시 확인해 주세요.",
   directive: "문구나 범위를 바꿀 수 있습니다. 기존 스타일과 겹치면 저장 전에 다시 확인합니다.",
+  "directive-agent": "AI가 지시 내용을 정리해 제안했습니다. 문구나 범위를 수정한 뒤 저장할 수 있습니다.",
   repeat: (count: number) => `이 작업 공간에서 ${count}번 반복된 요청입니다. 문구를 수정한 뒤 저장할 수 있습니다.`,
   agent: "AI가 반복된 요청을 정리해 제안했습니다. 문구를 수정한 뒤 저장할 수 있습니다.",
   question: "아래 내용을 기억할까요?", placeholder: "기억할 문구 (240자 이하)", scope: "저장 범위",
@@ -35,6 +36,7 @@ const en: typeof ko = {
   invalid: "Use one line of up to 240 characters. Omit paths, addresses, emails, secrets and one-off wording.",
   conflict: "The memory or database changed. Review the latest details.",
   directive: "Edit the text or scope. If it overlaps a saved style, you can compare them before saving.",
+  "directive-agent": "The agent refined your instruction into a memory. You can edit the text or scope before saving.",
   repeat: (count) => `Requested ${count} times in this workspace. You can edit the wording before saving.`,
   agent: "The agent summarized a repeated request. You can edit it before saving.",
   question: "Remember this request?", placeholder: "Memory text (up to 240 characters)", scope: "Scope",
@@ -129,7 +131,7 @@ function Suggestion({ theme, layout, item }: CardProps) {
   if (suggestion.status !== "pending") {
     let label = t[suggestion.status];
     if (suggestion.status === "saved") label = duplicate ? t.duplicate : `${t.saved} (${suggestion.savedScope === "host" ? t.host : localLabel})`;
-    if (suggestion.status === "dismissed" && (kept || suggestion.origin === "directive")) label = t.kept;
+    if (suggestion.status === "dismissed" && (kept || suggestion.styleReview)) label = t.kept;
     return <Section theme={theme}>
       <SettingRow theme={theme} compact={compact}>
         <Row><Badge theme={theme} tone={suggestion.status === "saved" ? "accent" : "neutral"} label={label} /></Row>
@@ -167,7 +169,7 @@ function Suggestion({ theme, layout, item }: CardProps) {
       <Row>
         <ActionButton theme={theme} variant="primary" size="sm" label={t.save} disabled={busy || !generation || !length || length > 240} onPress={() => void submit("save")} />
         <ActionButton theme={theme} variant="secondary" size="sm" label={t.skip} disabled={busy || !generation} onPress={() => void submit("dismiss")} />
-        {suggestion.origin !== "directive" && <ActionButton theme={theme} variant="subtle" size="sm" label={t.mute} disabled={busy || !generation} onPress={() => void submit("mute")} />}
+        {suggestion.origin !== "directive" && suggestion.origin !== "directive-agent" && <ActionButton theme={theme} variant="subtle" size="sm" label={t.mute} disabled={busy || !generation} onPress={() => void submit("mute")} />}
       </Row>
       {notice && <Banner theme={theme} tone={notice.tone} text={notice.text} />}
       {loadBanner}

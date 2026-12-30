@@ -47,11 +47,11 @@ function interaction(provider = "codex") {
   return { request, environment, agent, page, handle, workspace, entry, setUser, notices };
 }
 
-test("an explicit lasting preference can be learned and retrieved by the same project", async () => {
+test("an explicit lasting preference can be confirmed on a card and retrieved by the same project", async () => {
   const dir = mkdtempSync(join(scratch, "paseo-smem-auto-"));
   const { handlers, hooks, cleanup } = harness(join(dir, "settings.json"));
   try {
-    const { request, environment } = interaction();
+    const { request, environment, notices } = interaction();
     assert.equal(typeof handlers["memory.auto-settings"], "function");
     assert.deepEqual(handlers["memory.auto-settings"]!({}), { learn: false, use: false });
     handlers["memory.database"]!({ path: join(dir, "memory.sqlite") });
@@ -59,7 +59,18 @@ test("an explicit lasting preference can be learned and retrieved by the same pr
     const opened = await hooks["agent.open.before"]!({ request }, environment);
     const learn = opened.tools.find((tool: { name: string }) => tool.name === "memory_auto_learn");
     const lookup = opened.tools.find((tool: { name: string }) => tool.name === "memory_auto_lookup");
-    assert.equal((await learn.execute({ kind: "preference", text: preference }, environment)).structuredContent.status, "saved");
+    assert.equal((await learn.execute({ kind: "preference", text: preference }, environment)).structuredContent.status, "suggested");
+    assert.deepEqual((await lookup.execute({ query: "failing test" }, environment)).structuredContent.memories, []);
+    const posted = notices.at(-1);
+    assert.equal(posted?.kind, memorySuggestionItem.kind);
+    const input = memorySuggestionItem.schema.parse(posted?.data);
+    const { generation, suggestion } = memorySuggestion.output.parse(handlers["memory.suggestion"]!(input));
+    assert.ok(generation && suggestion?.status === "pending");
+    assert.equal(suggestion.origin, "directive");
+    assert.equal(suggestion.styleReview, undefined);
+    assert.equal(memorySuggestionResolve.output.parse(handlers["memory.suggestion.resolve"]!(memorySuggestionResolve.input.parse({
+      ...input, generation, revision: suggestion.revision, action: "save", text: suggestion.text, scope: suggestion.requestedScope ?? "host",
+    }))).status, "saved");
     assert.deepEqual((await lookup.execute({ query: "failing test" }, environment)).structuredContent.memories.map((row: { text: string }) => row.text), [preference]);
   } finally { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -88,21 +99,26 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     return result.rules;
   }
   const list = (kind = "style") => service.handlers["memory.search"]!({ kind, query: "" });
-  function review() {
-    const item = session.notices.at(-1);
+  function card(index = -1, targetNotices = session.notices) {
+    const item = targetNotices.at(index);
     assert.equal(item?.kind, memorySuggestionItem.kind);
     const input = memorySuggestionItem.schema.parse(item?.data);
     const { generation, suggestion } = memorySuggestion.output.parse(service.handlers["memory.suggestion"]!(input));
-    assert.ok(generation && suggestion?.status === "pending" && suggestion.overlap);
+    assert.ok(generation && suggestion);
     const target = { ...input, generation, revision: suggestion.revision };
-    function choose(action: "save" | "dismiss" = "save", changes: object = {}) {
+    function resolve(action: "save" | "dismiss" | "mute" = "save", changes: object = {}) {
       const data = memorySuggestionResolve.input.parse(action === "save" ? {
         ...target, action, text: suggestion!.text, scope: suggestion!.requestedScope ?? "host",
-        overlapToken: suggestion!.overlap!.token, ...changes,
+        ...(suggestion!.overlap ? { overlapToken: suggestion!.overlap.token } : {}), ...changes,
       } : { ...target, action });
       return memorySuggestionResolve.output.parse(service.handlers["memory.suggestion.resolve"]!(data));
     }
-    return { suggestion, choose };
+    return { suggestion, resolve };
+  }
+  function review() {
+    const { suggestion, resolve } = card();
+    assert.ok(suggestion.status === "pending" && suggestion.overlap);
+    return { suggestion, choose: (action: "save" | "dismiss" = "save", changes: object = {}) => resolve(action, changes) };
   }
   const open = () => service.hooks["agent.open.before"]!({ request: session.request }, session.environment);
   const { tools }: { tools: AgentToolDefinition[] } = await open();
@@ -111,8 +127,8 @@ async function fixture(t: TestContext, settings: { learn: boolean; use: boolean 
     const result = await tool.execute(tool.input.parse(input), session.environment as unknown as Parameters<AgentToolDefinition["execute"]>[1]);
     return result.structuredContent;
   }
-  return { ...service, ...session, open, configPath, databasePath, complete, rules, list, call, review,
-    learn: async (text = preference, kind = "preference") => (await call("memory_auto_learn", { text, kind }) as { status: string }).status,
+  return { ...service, ...session, open, configPath, databasePath, complete, rules, list, call, card, review,
+    learn: async (text = preference, kind = "preference", suggest?: true) => (await call("memory_auto_learn", suggest ? { text, kind, suggest } : { text, kind }) as { status: string }).status,
     lookup: async (query = "failing test") => (await call("memory_auto_lookup", { query }) as { memories: { text: string; scope: string }[] }).memories,
   };
 }
@@ -829,8 +845,10 @@ test("old style preferences are filtered before the list limit and reused only w
   assert.doesNotMatch((await f.open()).appendSystemPrompt.join("\n"), /존댓말로/);
 });
 
-test("a completed turn posts the exact stored preference in one chat notice", async (t) => {
+test("a completed turn posts the exact stored style in one chat notice", async (t) => {
   const f = await fixture(t);
+  const styleText = "존댓말로 답해 주세요";
+  f.setUser(`앞으로 ${styleText}`);
   const completed = { agent: f.agent, turnId: "turn-a", outcome: { kind: "completed" } };
   const append = f.handle.timeline.append;
   const savedAtNotice: unknown[] = [];
@@ -847,50 +865,54 @@ test("a completed turn posts the exact stored preference in one chat notice", as
   assert.deepEqual(f.notices, []);
   await f.hooks["agent.turn.after"]!(completed, f.environment);
   await f.hooks["agent.turn.after"]!(completed, f.environment);
-  assert.deepEqual(savedAtNotice, [preference]);
-  assert.deepEqual(f.notices, [{ type: "plugin", id: "auto-memory-saved:turn-a", kind: "auto-memory-saved", version: 2, data: { text: preference, scope: "host" } }]);
+  assert.deepEqual(savedAtNotice, [styleText]);
+  assert.deepEqual(f.notices, [{ type: "plugin", id: "auto-memory-saved:turn-a", kind: "auto-memory-saved", version: 2, data: { text: styleText, scope: "host" } }]);
   f.agent.activeTurn = { turnId: "turn-b" };
-  f.setUser("Review the failing test output.", 2);
-  assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
+  f.setUser("저장된 말투 확인", 2);
+  assert.deepEqual((await f.lookup("존댓말")).map((row) => row.text), [styleText]);
   assert.equal(f.notices.length, 1);
 });
 
 test("the optional learning tool posts a notice only for a new SQLite row", async (t) => {
   const f = await fixture(t);
-  f.setUser(`For this run only, ${preference}`);
-  assert.equal(await f.learn(), "skipped");
+  const styleText = "존댓말로 답해 주세요";
+  f.setUser(`이번만 ${styleText}`);
+  assert.equal(await f.learn(styleText), "skipped");
   assert.equal(f.notices.length, 0);
-  f.setUser(`For future work, ${preference}`);
-  assert.equal(await f.learn(), "saved");
-  assert.equal(await f.learn(), "duplicate");
-  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: preference, scope: "host" }]);
+  f.setUser(`앞으로 ${styleText}`);
+  assert.equal(await f.learn(styleText), "saved");
+  assert.equal(await f.learn(styleText), "duplicate");
+  assert.deepEqual(f.notices.map((notice) => notice.data), [{ text: styleText, scope: "host" }]);
 
   const db = new DatabaseSync(f.databasePath);
   try { db.exec("CREATE TRIGGER reject_insert BEFORE INSERT ON auto_memories BEGIN SELECT RAISE(ABORT, 'disk test'); END"); }
   finally { db.close(); }
-  const other = "Include the exact module path in failure reports.";
+  const other = "영어로 답해 주세요";
   f.agent.activeTurn = { turnId: "turn-b" };
-  f.setUser(`For future work, ${other}`, 2);
+  f.setUser(`앞으로 ${other}`, 2);
   await assert.rejects(() => f.learn(other), /disk test/);
   assert.equal(f.notices.length, 1);
 });
 
 test("a chat notice error does not change the saved SQLite result", async (t) => {
   const f = await fixture(t);
+  const styleText = "존댓말로 답해 주세요";
+  f.setUser(`앞으로 ${styleText}`);
   let attempted = 0;
   f.handle.timeline.append = async () => { attempted++; throw new Error("timeline unavailable"); };
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(styleText), "saved");
   assert.equal(attempted, 1);
-  assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
+  assert.deepEqual((await f.lookup("존댓말")).map((row) => row.text), [styleText]);
 });
 
 for (const provider of ["omp", "antigravity"]) {
-  test(`${provider} Auto Memory: a completed turn is available to a new session`, async (t) => {
+  test(`${provider} Auto Memory: a completed turn confirmation card is available to a new session once saved`, async (t) => {
     const f = await fixture(t);
     const source = interaction(provider);
     const turnId = source.agent.activeTurn.turnId;
     Object.assign(source.agent, { activeTurn: null });
     await f.hooks["agent.turn.after"]!({ agent: source.agent, turnId, outcome: { kind: "completed" } }, source.environment);
+    assert.equal(f.card(-1, source.notices).resolve().status, "saved");
 
     const next = interaction(provider);
     next.agent.id = next.handle.id = next.page.agentId = next.request.agentId = "agent-b";
@@ -917,22 +939,33 @@ for (const provider of ["omp", "antigravity"]) {
 test("local and explicit common memories stay within their exact host and project or workspace", async (t) => {
   const f = await fixture(t);
   f.setUser(`For future work, in this project only, ${preference}`);
-  assert.equal(await f.learn(), "saved");
-  assert.equal(await f.learn(), "duplicate");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(await f.learn(), "pending");
+  const projectCard = f.card();
+  assert.deepEqual([projectCard.suggestion.requestedScope, projectCard.suggestion.localKind], ["local", "project"]);
+  assert.equal(projectCard.resolve().status, "saved");
+  f.agent.activeTurn = { turnId: "turn-upper" };
   f.setUser(`For future work, in this project only, ${preference.toUpperCase()}`);
   assert.equal(await f.learn(preference.toUpperCase()), "duplicate");
   f.workspace.projectId = "foreign-project";
   assert.deepEqual(await f.lookup(), []);
+  f.agent.activeTurn = { turnId: "turn-host" };
   f.setUser(`For all projects, ${preference}`);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  const hostCard = f.card();
+  assert.equal(hostCard.suggestion.requestedScope, "host");
+  assert.equal(hostCard.resolve().status, "saved");
   assert.deepEqual((await f.lookup()).map((row) => row.scope), ["host"]);
   f.handle.address.serverId = "host-b";
   f.workspace.projectId = "project-a";
   assert.deepEqual(await f.lookup(), []);
   f.workspace.projectId = null;
+  f.agent.activeTurn = { turnId: "turn-workspace" };
   f.setUser(`From now on, in this workspace only, ${preference}`);
-  assert.equal(await f.learn(), "saved");
-  assert.deepEqual((await f.lookup()).map((row) => row.scope), ["workspace"]);
+  assert.equal(await f.learn(), "suggested");
+  const workspaceCard = f.card();
+  assert.deepEqual([workspaceCard.suggestion.requestedScope, workspaceCard.suggestion.localKind], ["local", "workspace"]);
+  assert.equal(workspaceCard.resolve().status, "saved");
   f.handle.workspaceId = f.agent.workspaceId = "workspace-b";
   assert.deepEqual(await f.lookup(), []);
   f.handle.address.serverId = "host-a";
@@ -947,9 +980,11 @@ test("local and explicit common memories stay within their exact host and projec
 test("a fresh agent on another project receives shared preferences on every open, without needing a lookup", async (t) => {
   const f = await fixture(t);
   await f.complete(`For future work, ${preference}`, "preference");
+  assert.equal(f.card().resolve().status, "saved");
   await f.complete("앞으로 한국어로 답해주세요", "style");
   await f.complete("앞으로 이 프로젝트에서만 결과에 모듈 이름을 적어주세요", "local");
-  assert.deepEqual(autoMemorySaved.schema.parse(f.notices[0]!.data), { text: preference, scope: "host" });
+  assert.equal(f.card().resolve().status, "saved");
+  assert.deepEqual(autoMemorySaved.schema.parse(f.notices[1]!.data), { text: "한국어로 답해주세요", scope: "host" });
   assert.deepEqual(autoMemorySaved.schema.parse({ text: preference }), { text: preference });
 
   const reopened = harness(f.configPath);
@@ -979,7 +1014,8 @@ test("a fresh agent on another project receives shared preferences on every open
 
 test("lookup without keywords works on an initial user prompt but learning still needs a client message ID", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   f.workspace.projectId = "project-b";
   f.page.entries = [f.entry({ type: "user_message", text: "앞으로 한국어로 답해 주세요" }, 2)];
   const recent = async () => ((await f.call("memory_auto_lookup", {})) as { memories: object[] }).memories;
@@ -1000,6 +1036,9 @@ test("explicit workspace and project restrictions apply to both launch and looku
   await f.complete("앞으로 이 프로젝트에서만 영어로", "project");
   assert.equal(f.review().choose().status, "saved");
   await f.complete("앞으로 이 워크스페이스에서만 결과에 작업 번호를 기재해 주세요", "workspace");
+  const wsCard = f.card();
+  assert.deepEqual([wsCard.suggestion.requestedScope, wsCard.suggestion.localKind], ["local", "workspace"]);
+  assert.equal(wsCard.resolve().status, "saved");
   f.agent.activeTurn = { turnId: "lookup" };
   f.setUser("저장된 설정 확인");
   const check = async (projectId: string, workspaceId: string, language: string, includeNumber: boolean) => {
@@ -1020,6 +1059,7 @@ test("explicit workspace and project restrictions apply to both launch and looku
 test("an open without a workspace receives only host memories", async (t) => {
   const f = await fixture(t);
   await f.complete("앞으로 결과에 요약을 먼저 포함해주세요", "common");
+  assert.equal(f.card().resolve().status, "saved");
   await f.complete("앞으로 이 프로젝트에서만 표로 작성해줘", "local");
   const request = { ...f.request, workspaceId: null };
   const paseo = { agents: { ref: () => ({ address: f.handle.address, current: () => null }) } };
@@ -1070,14 +1110,16 @@ test("repeated preferences require matching directives from separate turns and m
     assert.equal(await f.learn(), "skipped");
   }
   f.page.entries = [earlier(`I prefer ${preference}`, "turn-b", "client-b"), current];
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   const db = new DatabaseSync(f.databasePath, { readOnly: true });
   try {
     const row = db.prepare("SELECT source FROM auto_memories").get()!;
     const source = JSON.parse(String(row.source));
-    assert.equal(source.epoch, f.page.epoch);
-    assert.equal(source.projection, "projected");
-    assert.deepEqual(source.refs.map((ref: { turnId: string }) => ref.turnId), ["turn-a", "turn-b"]);
+    const original = JSON.parse(String(source.original));
+    assert.equal(original.epoch, f.page.epoch);
+    assert.equal(original.projection, "projected");
+    assert.deepEqual(original.refs.map((ref: { turnId: string }) => ref.turnId), ["turn-a", "turn-b"]);
     assert.doesNotMatch(row.source as string, /Include the exact/);
   } finally { db.close(); }
 });
@@ -1120,7 +1162,8 @@ test("procedures require the named current-turn shell verification with positive
 
 test("opt-out, background, child, scheduled and unsupported sessions retain only approved tools", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   const children = [{ parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }, { labels: { "paseo.parent-server-id": "server" } }];
   const childCases = new Set<object>(children);
   for (const change of [{ labels: { "smem-auto": "off" } }, { background: true }, { internal: true }, ...children,
@@ -1142,7 +1185,8 @@ test("opt-out, background, child, scheduled and unsupported sessions retain only
 
 test("attaching a running agent blocks its previously issued tools even with stale events and timeline metadata", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   assert.equal((await f.lookup()).length, 1);
   const refresh = f.handle.refresh;
   f.handle.refresh = async () => ({ agent: { ...f.agent, labels: { "paseo.parent-agent-id": "another" } } });
@@ -1156,7 +1200,8 @@ test("attaching a running agent blocks its previously issued tools even with sta
 
 test("independent persisted toggles gate old tools and keep approved-only startup intact", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   assert.deepEqual(f.handlers["memory.auto-settings"]!({ learn: false }), { learn: false, use: true });
   assert.equal(await f.learn(), "skipped");
   assert.equal((await f.lookup()).length, 1);
@@ -1191,9 +1236,11 @@ test("Claude can learn and a new same-project workspace gets at most five releva
   const f = await fixture(t);
   f.agent.provider = f.request.provider = "claude";
   const sentences = ["traces", "names", "locations", "commands", "stdout", "stderr"].map((noun) => `Include ${noun} in failure reports.`);
-  for (const sentence of sentences) {
+  for (const [i, sentence] of sentences.entries()) {
+    f.agent.activeTurn = { turnId: `turn-${i}` };
     f.setUser(`앞으로 ${sentence}`);
-    assert.equal(await f.learn(sentence), "saved");
+    assert.equal(await f.learn(sentence, "preference", true), "suggested");
+    assert.equal(f.card().resolve().status, "saved");
   }
   const next = interaction();
   next.agent.provider = next.request.provider = "claude";
@@ -1212,7 +1259,8 @@ test("Claude can learn and a new same-project workspace gets at most five releva
 
 test("settings edits and deletions change automatic memories without new agent tools", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   const listed = f.handlers["memory.search"]!({ kind: "auto", query: "failing test" });
   assert.equal(listed.total, 1);
   const { rowid, sourceHash, ...item } = listed.memories[0];
@@ -1232,13 +1280,18 @@ test("settings edits and deletions change automatic memories without new agent t
   assert.deepEqual(f.handlers["memory.delete"]!({ ...target, expectedText: edited, expectedSourceHash: changed.sourceHash }), { status: "deleted" });
   assert.deepEqual(await f.lookup("failure reports"), []);
   assert.ok(!(await f.open()).appendSystemPrompt.join("\n").includes(edited));
-  assert.equal(await f.learn(), "saved");
+  f.agent.activeTurn = { turnId: "turn-relearn" };
+  f.setUser(`For future work, ${preference}`);
+  assert.equal(await f.learn(), "suggested");
+  assert.equal(f.card().resolve().status, "saved");
   assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
 });
 
 test("a same-turn relearn after deletion gets a new source so stale settings requests conflict", async (t) => {
   const f = await fixture(t);
-  assert.equal(await f.learn(), "saved");
+  const styleText = "존댓말로 답해 주세요";
+  f.setUser(`앞으로 ${styleText}`);
+  assert.equal(await f.learn(styleText), "saved");
   const listed = f.handlers["memory.search"]!({ kind: "auto", query: "" });
   const { rowid, sourceHash, hostId, scope, text } = listed.memories[0];
   const target = { kind: "auto", generation: listed.generation, rowid, hostId, scope, expectedText: text, expectedSourceHash: sourceHash };
@@ -1246,10 +1299,130 @@ test("a same-turn relearn after deletion gets a new source so stale settings req
   Object.assign(f.agent, { activeTurn: null });
   await f.hooks["agent.turn.after"]!({ agent: f.agent, turnId: "turn-a", outcome: { kind: "completed" } }, f.environment);
   const relearned = f.handlers["memory.search"]!({ kind: "auto", query: "" }).memories;
-  assert.deepEqual(relearned.map((item: { rowid: number; text: string }) => [item.rowid, item.text]), [[rowid, preference]]);
+  assert.deepEqual(relearned.map((item: { rowid: number; text: string }) => [item.rowid, item.text]), [[rowid, styleText]]);
   assert.notEqual(relearned[0].sourceHash, sourceHash);
-  assert.deepEqual(f.handlers["memory.edit"]!({ ...target, text: "Include the exact trace name in failure reports." }), { status: "conflict" });
+  assert.deepEqual(f.handlers["memory.edit"]!({ ...target, text: "공손하게 답해 주세요" }), { status: "conflict" });
   assert.deepEqual(f.handlers["memory.delete"]!(target), { status: "conflict" });
   f.agent.activeTurn = { turnId: "turn-a" };
-  assert.deepEqual((await f.lookup()).map((row) => row.text), [preference]);
+  assert.deepEqual((await f.lookup("존댓말")).map((row) => row.text), [styleText]);
+});
+
+test("an agent can refine an explicit general preference into a confirmation card and after-turn hook does not duplicate or overwrite it", async (t) => {
+  const f = await fixture(t);
+  const raw = '앞으로 쉽게 설명해 드리겠습니다 이런 표현 쓰지 말것';
+  const refined = '설명할 때 "쉽게 설명해 드리겠습니다" 같은 안내 표현을 사용하지 않음';
+  f.setUser(raw);
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: refined }), { status: "skipped", reason: "suggest_required" });
+  assert.equal(f.list("auto").total, 0);
+  assert.equal(await f.learn(refined, "preference", true), "suggested");
+  assert.equal(f.list("auto").total, 0);
+  assert.equal(f.notices.length, 1);
+
+  await f.complete(raw, "turn-a");
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.list("auto").total, 0);
+
+  const proposed = f.card();
+  assert.equal(proposed.suggestion.origin, "directive-agent");
+  assert.equal(proposed.suggestion.styleReview, undefined);
+  assert.equal(proposed.suggestion.requestedScope, "host");
+  assert.equal(proposed.suggestion.text, refined);
+  assert.equal(proposed.resolve().status, "saved");
+  assert.equal(f.list("auto").total, 1);
+  assert.equal(f.list("auto").memories[0].text, refined);
+  assert.ok((await f.open()).appendSystemPrompt.join("\n").includes(JSON.stringify(refined)));
+  f.agent.activeTurn = { turnId: "turn-lookup" };
+  f.setUser("저장된 지침 확인");
+  assert.deepEqual((await f.lookup("안내 표현")).map((row) => row.text), [refined]);
+
+  f.agent.activeTurn = { turnId: "turn-dup" };
+  f.setUser(raw);
+  assert.equal(await f.learn(refined, "preference", true), "duplicate");
+  await f.complete(raw, "turn-dup");
+  assert.equal(f.notices.length, 1);
+});
+
+test("explicit general preference cards respect scope, work with repeatMode off, bypass unsolicited limits, and fall back to an editable card without tool calls", async (t) => {
+  const f = await fixture(t);
+  f.rules({ repeatMode: "off" });
+  const rawProject = '앞으로 이 프로젝트에서만 설명할 때 "초등학생도 이해하기 쉽게 정리" 이런 단어 쓰지 말것';
+  const refinedProject = '설명할 때 "초등학생도 이해하기 쉽게 정리" 같은 명시적 표현을 사용하지 않음';
+  f.setUser(rawProject);
+  assert.equal(await f.learn(refinedProject, "preference", true), "suggested");
+  const projectCard = f.card();
+  assert.equal(projectCard.suggestion.origin, "directive-agent");
+  assert.equal(projectCard.suggestion.requestedScope, "local");
+  assert.equal(projectCard.suggestion.localKind, "project");
+  assert.equal(projectCard.resolve("dismiss").status, "dismissed");
+  assert.equal(f.list("auto").total, 0);
+
+  await f.complete(rawProject, "turn-fallback");
+  assert.equal(f.list("auto").total, 0);
+  const fallbackCard = f.card();
+  assert.equal(fallbackCard.suggestion.origin, "directive");
+  assert.equal(fallbackCard.suggestion.styleReview, undefined);
+  assert.equal(fallbackCard.suggestion.requestedScope, "local");
+  assert.equal(fallbackCard.suggestion.text, '설명할 때 "초등학생도 이해하기 쉽게 정리" 이런 단어 쓰지 말것');
+  assert.equal(fallbackCard.resolve("save", { text: refinedProject }).status, "saved");
+  f.agent.activeTurn = { turnId: "turn-lookup" };
+  f.setUser("저장된 지침 확인");
+  assert.deepEqual((await f.lookup("명시적 표현")).map((row) => ({ text: row.text, scope: row.scope })), [{ text: refinedProject, scope: "project" }]);
+});
+
+test("refined preference cards reject unsafe or command rewrites, preserve style literal rules, and still trigger style overlap comparisons", async (t) => {
+  const f = await fixture(t);
+  f.setUser("앞으로 설명할 때 불필요한 서론은 생략해 줘");
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: "비밀번호는 로그에 적지 않음", suggest: true }), { status: "skipped", reason: "suggestion_filtered" });
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: "검증 시 `npm test`를 실행함", suggest: true }), { status: "skipped", reason: "procedure_required" });
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: "서론을 생략할까요?", suggest: true }), { status: "skipped", reason: "suggestion_filtered" });
+
+  f.agent.activeTurn = { turnId: "style-turn" };
+  f.setUser(directiveWithEnding);
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: "문장 끝에 추측 어미를 붙임", suggest: true }), { status: "skipped", reason: "suggestion_not_applicable" });
+
+  await f.complete("앞으로 반말로", "base-style");
+  await f.complete("앞으로 존댓말로", "overlap-style");
+  const styleReviewCard = f.review();
+  assert.equal(styleReviewCard.suggestion.styleReview, true);
+  assert.equal(styleReviewCard.choose("dismiss").status, "dismissed");
+
+  f.agent.activeTurn = { turnId: "refined-style" };
+  f.setUser("앞으로 항상 정중하고 격식 있는 문체로 답변해 주세요");
+  assert.equal(await f.learn("존댓말로", "preference", true), "suggested");
+  const overlapCard = f.review();
+  assert.equal(overlapCard.suggestion.origin, "directive-agent");
+  assert.equal(overlapCard.suggestion.styleReview, undefined);
+  assert.equal(overlapCard.suggestion.overlap?.existing[0]?.text, "반말로");
+  assert.equal(overlapCard.choose("save").status, "saved");
+  assert.match((await f.open()).appendSystemPrompt.join("\n"), /존댓말로/);
+});
+
+test("directive-agent cards do not consume the per-session unsolicited agent suggestion quota", async (t) => {
+  const f = await fixture(t);
+  for (let i = 0; i < 4; i++) {
+    f.agent.activeTurn = { turnId: `dir-${i}` };
+    f.setUser(`앞으로 보고서 항목 ${i}에는 원인 분석을 포함해 줘`);
+    assert.equal(await f.learn(`보고서 항목 ${i}에 원인 분석을 포함함`, "preference", true), "suggested");
+  }
+  f.agent.activeTurn = { turnId: "unsolicited-1" };
+  f.page.entries = [
+    f.entry({ type: "user_message", text: "코드 리뷰는 요약부터 해줘", clientMessageId: "c-earlier" }, 1, "earlier"),
+    f.entry({ type: "user_message", text: "이번에도 요약부터 알려줘", clientMessageId: "c-now" }, 2, "unsolicited-1"),
+  ];
+  assert.equal(await f.learn("코드 리뷰는 요약부터 작성함", "preference", true), "suggested");
+  const unsolicitedCard = f.card();
+  assert.equal(unsolicitedCard.suggestion.origin, "agent");
+});
+
+test("agent open system prompt guides refined preference cards only when memory_auto_learn is attached", async (t) => {
+  const f = await fixture(t);
+  const openWith = (caps: object) => f.hooks["agent.open.before"]!({
+    request: { ...f.request, reason: "create", capabilities: { ...capabilities, ...caps } },
+  }, f.environment);
+  const withTool = (await openWith({})).appendSystemPrompt.join("\n");
+  assert.match(withTool, /rewrite it into one clear, concise instruction/);
+  assert.match(withTool, /memory_auto_learn/);
+  const withoutTool = (await openWith({ disabledTools: ["memory_auto_learn"] })).appendSystemPrompt.join("\n");
+  assert.doesNotMatch(withoutTool, /memory_auto_learn/);
+  assert.match(withoutTool, /Explicit general preferences require confirmation on a chat card/);
 });

@@ -146,10 +146,11 @@ export function contributeMemory(server: PluginServerContext, configPath: string
           }
         }
         if (supported && settings?.learn) {
-          instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. No memory tool call is needed for automatic learning. When styles overlap, the saved style remains until the user chooses on the comparison card. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
+          instructions.push("Paseo checks completed turns for lasting preferences, response styles and verified reusable procedures. Explicit general preferences require confirmation on a chat card before saving; recognized response styles and verified procedures can save automatically. When styles overlap, the saved style remains until the user chooses on the comparison card. Do not edit instructions, configuration, or other files to compensate for unavailable memory tools, and do not claim persistence without confirmation.");
           if (canAttach(automatic.learn.name)) {
             result.tools.push(automatic.learn);
-            if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may call memory_auto_learn with suggest: true to show an editable confirmation card instead of saving directly.");
+            instructions.push("When the user gives an explicit standing preference (for example with triggers like '앞으로' or 'From now on'), rewrite it into one clear, concise instruction (up to 240 characters, keeping any quoted literal phrases and omitting scope prefixes) and call memory_auto_learn with kind: 'preference' and suggest: true to show an editable confirmation card. Leave recognized response styles (e.g., formality, language, length, sentence endings) and backticked test procedures to automatic handling.");
+            if (config.styleRules?.repeatMode !== "off") instructions.push("For requests the user repeats in different wording, you may also call memory_auto_learn with kind: 'preference' and suggest: true to show an editable confirmation card instead of saving directly.");
           }
         }
         if (canPrompt && instructions.length) result.appendSystemPrompt = [...(result.appendSystemPrompt ?? []), instructions.join("\n")];

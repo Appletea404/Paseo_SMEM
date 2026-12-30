@@ -94,7 +94,7 @@ const ko = {
     missing_target: "선택한 호스트·프로젝트·워크스페이스를 찾을 수 없습니다.",
   },
   guide: {
-    kinds: { label: "기억 종류", text: "등록한 말머리 뒤에 짧은 지시를 한 줄로 적어 주세요. 반복 요청은 저장 규칙에서 횟수와 처리 방식을 선택할 수 있습니다. 횟수는 원문 없이 해시로 집계합니다. 질문·일회성 요청·민감한 정보는 자동 저장에서 제외합니다." },
+    kinds: { label: "기억 종류", text: "등록한 말머리 뒤에 짧은 지시를 한 줄로 적어 주세요. 정형 답변 스타일과 검증된 테스트 절차는 조건을 만족하면 자동 저장되며, 일반 작업·응답 선호는 AI가 문구를 정리해 대화창의 확인 카드로 제안합니다. 반복 요청은 저장 규칙에서 횟수와 처리 방식을 선택할 수 있습니다. 횟수는 원문 없이 해시로 집계합니다. 질문·일회성 요청·민감한 정보는 자동 저장에서 제외합니다." },
     scope: { label: "범위", text: "새 자동 기억은 이 호스트의 모든 프로젝트에서 공유합니다. ‘앞으로 이 프로젝트에서만’ 또는 ‘앞으로 이 워크스페이스에서만’으로 시작하면 해당 범위에만 저장합니다. 확인 카드에서도 범위를 선택할 수 있습니다. 같은 DB와 범위를 쓰는 사람에게 보이므로 민감한 정보는 입력하지 마세요." },
     startup: { label: "대화 시작과 재개", text: "자동 재사용을 켜면 시작 지시문을 지원하는 에이전트에 스타일 최대 5개와 작업 선호·절차 합계 최대 5개를 전달합니다. 같은 종류의 스타일은 워크스페이스, 프로젝트, 호스트 순으로 우선합니다. 새 대화에는 호스트에 고정한 승인 기억도 최대 5개 전달합니다. 고정 항목이 없으면 대화에서 승인한 최근 호스트 기억 중 800자 이하를 최대 5개 전달합니다. 하위 세션에는 자동 전달하지 않습니다." },
     authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
@@ -162,7 +162,7 @@ const en: typeof ko = {
     missing_target: "The selected host, project or workspace could not be found.",
   },
   guide: {
-    kinds: { label: "Kinds", text: "Use a single line with a registered phrase to set a preference. Choose the threshold and action for repeated requests under Rules. Repetitions are counted by hash. Questions, one-off requests and sensitive information are excluded from automatic saving." },
+    kinds: { label: "Kinds", text: "Use a single line with a registered phrase to set a preference. Recognized response styles and verified test procedures can save automatically, while general standing preferences are refined into an editable confirmation card in chat before saving. Choose the threshold and action for repeated requests under Rules. Repetitions are counted by hash. Questions, one-off requests and sensitive information are excluded from automatic saving." },
     scope: { label: "Scope", text: "New automatic memories default to all projects on this host. Specify “in this project only” or “in this workspace only” after a phrase such as “From now on” to limit a memory. You can also choose a scope on confirmation cards. Keep sensitive information out of shared memories." },
     startup: { label: "Starting and resuming", text: "With reuse enabled, supported providers receive up to five styles and five preferences or procedures on each open. Workspace styles take precedence over project styles, then host defaults. New conversations also get up to five pinned host memories or, if none are pinned, up to five recent conversation-approved host memories of 800 characters or fewer. Child sessions receive neither automatically." },
     authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },

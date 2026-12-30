@@ -95,12 +95,12 @@ In **Memories**, filter by kind and scope, then search, edit, or delete entries.
 <details>
 <summary>Agent tools and learning requirements</summary>
 
-The plugin checks eligible completed turns without making an extra model call. The session label `smem-auto=off` disables both automatic features for that session. Background, internal, scheduled, and child sessions are excluded from automatic learning.
+The plugin checks eligible completed turns without making an extra model call. Recognized response styles and verified test procedures can save automatically, while general standing preferences are refined by the active agent into an editable confirmation card in chat before saving (or posted with the original wording if the turn completes without a tool call). The session label `smem-auto=off` disables both automatic features for that session. Background, internal, scheduled, and child sessions are excluded from automatic learning.
 
 | Tool | Purpose |
 | --- | --- |
 | `memory_auto_lookup` | Returns up to five active automatic memories. Omit the query for recent entries or use a short keyword. |
-| `memory_auto_learn` | Checks the user’s directive against the current turn. An agent can use `suggest: true` for a repeated preference phrased differently. |
+| `memory_auto_learn` | Checks the user’s directive against the current turn. An agent can use `suggest: true` to refine an explicit general preference or a repeated preference phrased differently into an editable confirmation card. |
 | `memory_lookup` | Searches approved memories in the requested host, project, or current workspace scopes. Returns 20 by default, up to 50. |
 | `memory_propose` | After a correction or explicit request, Claude Code and Codex can propose a memory for review through native questions. |
 
