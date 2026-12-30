@@ -18,11 +18,11 @@ const ko = {
   enabledTitle: "작업 요약 사용",
   enabledHint: "대화창 위에 ‘요약 후 보관’ 버튼과 /recap 명령을 표시하고, 필요할 때 과거 맥락을 찾는 memory_recap_lookup 도구를 연결합니다. 기존 장기기억과 분리되며 새 대화 시작 시 자동 주입되지 않습니다.",
   retentionTitle: "자동 보관 기간",
-  retentionHint: "오래된 작업 맥락이 쌓이지 않도록 기간이 지난 요약은 조회·저장 시 자동으로 정리합니다.",
+  retentionHint: "오래된 작업 맥락이 쌓이지 않도록 기간이 지난 요약은 조회에서 숨기고 다음 저장 때 삭제합니다.",
   days: (n: number) => `${n}일`,
   cliTitle: "AI 요약 CLI 모델 (구독제)",
   customModelTitle: "별도 CLI 모델 지정",
-  customModelHint: "별도 API Key 없이 Paseo에 로그인된 구독제 CLI(Claude, Codex, OMP, Antigravity 등)를 도구 차단된 백그라운드 helper로 1회 실행해 요약합니다. 끄면 현재 대화와 같은 모델을 사용합니다.",
+  customModelHint: "별도 API Key 없이 Paseo에 로그인된 구독제 CLI(Claude, Codex, OMP, Antigravity 등)를 도구 권한을 제한한 백그라운드 helper로 1회 실행해 요약합니다. 끄면 현재 대화와 같은 모델을 사용합니다.",
   disableThinkingTitle: "Thinking 최소화",
   disableThinkingHint: "켜면 선택한 모델의 가장 낮은 thinking 단계를 사용해 요약 속도를 높이고 구독 사용량을 줄입니다.",
   providerLabel: "CLI Provider",
@@ -30,6 +30,8 @@ const ko = {
   thinkingLabel: "Thinking 단계",
   loadingModels: "사용 가능한 CLI 모델 목록을 불러오는 중입니다…",
   noProviders: "활성화된 CLI provider가 없습니다.",
+  unsupported: "(미지원)",
+  unsupportedSelected: "선택한 provider는 도구 권한을 제한할 수 없어 AI 요약에 사용할 수 없습니다. 다른 provider를 선택해 주세요.",
   noModels: "선택한 provider에서 사용 가능한 모델이 없습니다.",
   connect: "작업 요약을 저장·조회하려면 먼저 ‘DB·안내’에서 데이터베이스를 열어 주세요.",
   loading: "작업 요약 설정을 불러오는 중입니다.",
@@ -62,7 +64,7 @@ const en: typeof ko = {
   enabledTitle: "Enable session recaps",
   enabledHint: "Shows Recap & Archive above the composer, enables /recap, and attaches memory_recap_lookup for on-demand context lookup. Stored separately from standing memories and never injected at startup.",
   retentionTitle: "Retention period",
-  retentionHint: "Older session recaps are automatically removed on lookup or save so stale context does not accumulate.",
+  retentionHint: "Older session recaps are hidden from lookup and deleted on the next save so stale context does not accumulate.",
   days: (n) => `${n}d`,
   cliTitle: "AI recap CLI model (subscription)",
   customModelTitle: "Use a custom CLI model",
@@ -74,6 +76,8 @@ const en: typeof ko = {
   thinkingLabel: "Thinking level",
   loadingModels: "Loading available CLI models…",
   noProviders: "No enabled CLI providers were found.",
+  unsupported: "(unsupported)",
+  unsupportedSelected: "The selected provider cannot run with restricted tool permissions, so AI recaps cannot use it. Choose another provider.",
   noModels: "No selectable models were returned for this provider.",
   connect: "Open a database in Setup & help to save and browse session recaps.",
   loading: "Loading session recap settings…",
@@ -131,6 +135,10 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
   const [notice, setNotice] = useState<{ tone: "success" | "warning" | "danger"; text: string }>();
   const requestId = useRef(0);
   const catalogRequestId = useRef(0);
+  const scopeRef = useRef(scope);
+  const appliedRef = useRef(applied);
+  scopeRef.current = scope;
+  appliedRef.current = applied;
 
   useEffect(() => {
     let active = true;
@@ -181,7 +189,7 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
     try {
       const updated = await rpcSettings(patch);
       setConfig(updated);
-      if (patch.retentionDays !== undefined) void refreshList(scope, applied);
+      if (patch.retentionDays !== undefined) void refreshList(scopeRef.current, appliedRef.current);
     } catch {
       setConfigError(t.saveError);
     } finally {
@@ -198,7 +206,7 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
       if (outcome.status === "deleted") setNotice({ tone: "success", text: t.deleted });
       else if (outcome.status === "conflict") setNotice({ tone: "warning", text: t.conflict });
       else setNotice({ tone: "warning", text: t.notFound });
-      void refreshList(scope, applied);
+      void refreshList(scopeRef.current, appliedRef.current);
     } catch (e) {
       setNotice({ tone: "danger", text: String(e) });
     } finally {
@@ -242,10 +250,15 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
         <SettingRow theme={theme} compact={compact} title={t.providerLabel}>
           {loadingCatalog && !catalog ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.loadingModels}</Text>
             : !catalog?.providers.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.noProviders}</Text>
-            : <Row>{catalog.providers.map((providerId) => <ActionButton key={providerId} theme={theme} size="sm"
-              label={catalog.providerLabels[providerId] || providerId}
-              selected={config.provider === providerId} disabled={savingConfig || !config.enabled}
-              onPress={() => void updateConfig({ provider: providerId, model: "", thinkingOptionId: "" })} />)}</Row>}
+            : <Row>{catalog.providers.map((providerId) => {
+              const unsupported = catalog.unsupportedProviders.includes(providerId);
+              const label = catalog.providerLabels[providerId] || providerId;
+              return <ActionButton key={providerId} theme={theme} size="sm"
+                label={unsupported ? `${label} ${t.unsupported}` : label}
+                selected={config.provider === providerId} disabled={savingConfig || !config.enabled || unsupported}
+                onPress={() => void updateConfig({ provider: providerId, model: "", thinkingOptionId: "" })} />;
+            })}</Row>}
+          {catalog?.unsupportedProviders.includes(config.provider) && <Banner theme={theme} tone="warning" text={t.unsupportedSelected} />}
         </SettingRow>
         {config.provider ? <SettingRow theme={theme} compact={compact} title={t.modelLabel}>
           {loadingCatalog ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.loadingModels}</Text>

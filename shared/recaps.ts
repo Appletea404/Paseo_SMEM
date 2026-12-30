@@ -3,18 +3,19 @@ import { z } from "zod";
 
 export const RECAP_HELPER_LABEL = "paseo-smem.purpose";
 export const RECAP_HELPER_PURPOSE = "recap-generation";
+export const RECAP_REQUEST_PREFIX = "paseo-smem-recap:";
 
 export const recapRetentionDaysSchema = z.union([z.literal(30), z.literal(60), z.literal(90)]);
 export type RecapRetentionDays = z.infer<typeof recapRetentionDaysSchema>;
 
 export const recapSettingsSchema = z.object({
-  enabled: z.boolean().default(false),
-  retentionDays: recapRetentionDaysSchema.default(60),
-  customModel: z.boolean().default(false),
-  provider: z.string().max(120).default(""),
-  model: z.string().max(200).default(""),
-  disableThinking: z.boolean().default(true),
-  thinkingOptionId: z.string().max(120).default(""),
+  enabled: z.boolean(),
+  retentionDays: recapRetentionDaysSchema,
+  customModel: z.boolean(),
+  provider: z.string().max(120),
+  model: z.string().max(200),
+  disableThinking: z.boolean(),
+  thinkingOptionId: z.string().max(120),
 }).strict();
 export type RecapSettings = z.output<typeof recapSettingsSchema>;
 
@@ -53,6 +54,7 @@ export const recapModels = defineRpc({
   output: z.object({
     providers: z.array(z.string()),
     providerLabels: z.record(z.string(), z.string()),
+    unsupportedProviders: z.array(z.string()),
     models: z.array(recapModelOptionSchema),
     error: z.string().nullable(),
   }),
@@ -63,10 +65,12 @@ const recapTitle = z.string().trim().min(1).max(120);
 const recapSummary = z.string().trim().min(1).max(1200);
 const recapFiles = z.array(z.string().trim().min(1).max(260)).max(20);
 const recapScopeKind = z.enum(["project", "workspace"]);
+export const recapScopeSchema = z.object({ kind: recapScopeKind, id: z.string().min(1) }).strict();
+export type RecapScope = z.infer<typeof recapScopeSchema>;
 
 export const recapEntrySchema = z.object({
   id: z.string().uuid(),
-  scope: z.object({ kind: recapScopeKind, id: z.string().min(1) }),
+  scope: recapScopeSchema,
   agentId: z.string().min(1),
   title: z.string().min(1),
   summary: z.string().min(1),
@@ -85,8 +89,9 @@ export const recapDraft = defineRpc({
       title: z.string(),
       summary: z.string(),
       files: z.array(z.string()),
-      scopeKind: recapScopeKind,
-      dbConnected: z.boolean(),
+      scope: recapScopeSchema,
+      generation: z.string().nullable(),
+      requestId: z.string().uuid(),
     }),
     z.object({ status: z.enum(["disabled", "ineligible", "unavailable"]) }),
   ]),
@@ -94,7 +99,7 @@ export const recapDraft = defineRpc({
 
 export const recapSummarizeStateSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("idle") }),
-  z.object({ state: z.literal("running") }),
+  z.object({ state: z.literal("running"), jobId: z.string() }),
   z.object({
     state: z.literal("done"),
     title: z.string(),
@@ -102,18 +107,23 @@ export const recapSummarizeStateSchema = z.discriminatedUnion("state", [
     files: z.array(z.string()),
     provider: z.string(),
     model: z.string(),
+    cleanupError: z.string().nullable(),
   }),
   z.object({ state: z.literal("error"), error: z.string() }),
 ]);
 export type RecapSummarizeState = z.output<typeof recapSummarizeStateSchema>;
 
+const recapJobId = z.string().min(1).max(200);
+export const recapSummarizeInputSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("start"), agentId, language: z.enum(["ko", "en"]).optional() }).strict(),
+  z.object({ action: z.literal("status"), agentId, jobId: recapJobId }).strict(),
+  z.object({ action: z.literal("cancel"), agentId, jobId: recapJobId }).strict(),
+]);
+export type RecapSummarizeInput = z.output<typeof recapSummarizeInputSchema>;
+
 export const recapSummarize = defineRpc({
   name: "memory.recap.summarize",
-  input: z.object({
-    agentId,
-    action: z.enum(["start", "status"]),
-    language: z.enum(["ko", "en"]).optional(),
-  }).strict(),
+  input: recapSummarizeInputSchema,
   output: recapSummarizeStateSchema,
 });
 
@@ -121,6 +131,9 @@ export const recapSave = defineRpc({
   name: "memory.recap.save",
   input: z.object({
     agentId,
+    generation: z.string().min(1),
+    scope: recapScopeSchema,
+    requestId: z.string().uuid(),
     title: recapTitle,
     summary: recapSummary,
     files: recapFiles.optional(),
@@ -128,7 +141,8 @@ export const recapSave = defineRpc({
     archive: z.boolean().default(false),
   }).strict(),
   output: z.object({
-    status: z.enum(["saved", "saved_and_archived", "saved_archive_failed", "disabled", "unavailable", "ineligible", "invalid"]),
+    status: z.enum(["saved", "saved_and_archived", "saved_archive_failed", "disabled", "unavailable", "ineligible", "invalid",
+      "conflict", "busy", "has_children"]),
     id: z.string().uuid().optional(),
   }),
 });

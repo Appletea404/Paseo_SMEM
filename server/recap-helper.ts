@@ -1,20 +1,33 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
-  RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE, type RecapSettings, type RecapSummarizeState,
+  RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE, type RecapSettings, type RecapSummarizeInput, type RecapSummarizeState,
 } from "../shared/recaps.ts";
 import { paseoCli } from "./attach-existing.ts";
 import { isChildSession } from "./auto-memory.ts";
-import { session } from "./context.ts";
+import { sameContext, session } from "./context.ts";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 type TimelineHandle = AgentHandle["timeline"];
+type HelperWorkspace = Awaited<ReturnType<Paseo["workspaces"]["create"]>>;
+type HelperConfig = Parameters<HelperWorkspace["agents"]["create"]>[0]["config"];
+type Message = { role: "user" | "assistant"; text: string };
+// React Native's global types hide these Node members.
+type JobSignal = AbortSignal & { readonly reason: unknown; throwIfAborted(): void };
+const Signals = AbortSignal as unknown as { any(signals: AbortSignal[]): JobSignal; timeout(ms: number): JobSignal };
 
-const RECAP_TIMEOUT_MS = 90_000;
-const MAX_JOBS = 100;
+const JOB_TIMEOUT_MS = 120_000;
+const RESULT_TTL_MS = 300_000;
+const CLEANUP_TIMEOUT_MS = 15_000;
+const SHUTDOWN_TIMEOUT_MS = 1_500;
+const MAX_RUNNING_JOBS = 2;
+export const MAX_TIMELINE_PAGES = 8;
+export const MAX_INPUT_CHARS = 24_000;
+export const MAX_RAW_MESSAGE_CHARS = 16_000;
 
 const SYSTEM_PROMPT = [
   "You summarize a coding conversation into a concise JSON session recap only.",
@@ -35,47 +48,25 @@ export interface HelperModeCandidate {
 export type HelperRestrictions =
   | {
     supported: true;
-    modeId?: string;
+    modeId: string;
     options?: Record<string, unknown>;
     mcpServers?: Record<string, Record<string, unknown>>;
   }
   | { supported: false };
 
-const PREFERRED_MODE_IDS: Readonly<Record<string, readonly string[]>> = {
+// Only modes reviewed for this helper. A provider or mode missing here is unsupported.
+const SAFE_MODE_IDS: Readonly<Record<string, readonly string[]>> = {
   claude: ["plan"],
+  codex: ["auto"],
+  opencode: ["plan"],
+  omp: ["ask"],
+  antigravity: ["plan", "default"],
   muse: ["denyUnmatched"],
-  goose: ["chat"],
 };
 
-const READ_ONLY_ID = /^read[-_ ]?only$/i;
-const PERMISSIVE_HINT = /full|bypass|yolo|accept|auto|unattended|danger|trust|skip/i;
-
-function permissionRank(mode: HelperModeCandidate): number | null {
-  if (mode.colorTier === "dangerous" || mode.isUnattended === true) return null;
-  if (READ_ONLY_ID.test(mode.id)) return 0;
-  if (mode.colorTier === "planning") return 1;
-  if (mode.colorTier === "safe") return 2;
-  const permissive = PERMISSIVE_HINT.test(`${mode.id} ${mode.label ?? ""}`);
-  if (!mode.colorTier && !permissive) return 3;
-  if (mode.colorTier === "moderate") return 4;
-  return permissive ? 5 : 4;
-}
-
-export function leastPrivilegeModeId(
-  provider: string,
-  modes: readonly HelperModeCandidate[] | null | undefined,
-): string | undefined {
-  if (!modes || modes.length === 0) return undefined;
-  for (const id of PREFERRED_MODE_IDS[provider] ?? []) {
-    if (modes.some((mode) => mode.id === id)) return id;
-  }
-  let best: { id: string; rank: number } | undefined;
-  for (const mode of modes) {
-    const rank = permissionRank(mode);
-    if (rank === null) continue;
-    if (!best || rank < best.rank) best = { id: mode.id, rank };
-  }
-  return best?.id;
+function safeModeId(provider: string, modes: readonly HelperModeCandidate[] | undefined) {
+  return SAFE_MODE_IDS[provider]?.find((id) => modes?.some((mode) => mode.id === id &&
+    mode.colorTier !== "dangerous" && mode.isUnattended !== true));
 }
 
 const CLAUDE_DISALLOWED_TOOLS = [
@@ -90,9 +81,7 @@ const CLAUDE_DISALLOWED_TOOLS = [
   "Write", "mcp__paseo",
 ] as const;
 
-const CODEX_MODE_IDS = ["auto", "auto-review", "full-access"];
 const PLACEHOLDER_PROVIDERS = new Set(["omp", "antigravity"]);
-const UNRESTRICTABLE_PROVIDERS = new Set(["pi"]);
 const DEAD_MCP_URL = "http://127.0.0.1:9/mcp";
 
 function deadStdioServer(platform: NodeJS.Platform): Record<string, unknown> {
@@ -101,24 +90,18 @@ function deadStdioServer(platform: NodeJS.Platform): Record<string, unknown> {
     : { type: "stdio", command: "/usr/bin/false", args: [] };
 }
 
-function isCodexFamily(provider: string, modes: readonly HelperModeCandidate[] | undefined): boolean {
-  if (provider === "codex") return true;
-  const ids = modes?.map((mode) => mode.id) ?? [];
-  return ids.length === CODEX_MODE_IDS.length && CODEX_MODE_IDS.every((id) => ids.includes(id));
-}
-
 export function helperRestrictionsFor(
   provider: string,
   modes: readonly HelperModeCandidate[] | undefined,
   platform: NodeJS.Platform = process.platform,
 ): HelperRestrictions {
-  if (UNRESTRICTABLE_PROVIDERS.has(provider)) return { supported: false };
-  const modeId = leastPrivilegeModeId(provider, modes);
+  const modeId = safeModeId(provider, modes);
+  if (!modeId) return { supported: false };
   const placeholder = { paseo: deadStdioServer(platform) };
   if (provider === "claude") {
     return {
       supported: true,
-      modeId: "plan",
+      modeId,
       options: {
         disallowedTools: [...CLAUDE_DISALLOWED_TOOLS],
         extraArgs: { "strict-mcp-config": null },
@@ -131,25 +114,24 @@ export function helperRestrictionsFor(
       },
     };
   }
-  if (isCodexFamily(provider, modes)) {
+  if (provider === "codex") {
     return {
       supported: true,
-      ...(modeId ? { modeId } : {}),
+      modeId,
       options: { sandbox_mode: "read-only", approval_policy: "never", web_search: "disabled" },
       mcpServers: placeholder,
     };
   }
   if (provider === "opencode") {
-    return { supported: true, ...(modeId ? { modeId } : {}), options: { permission: "deny" } };
+    return { supported: true, modeId, options: { permission: "deny" } };
   }
   if (provider === "muse") {
     return {
       supported: true,
-      ...(modeId ? { modeId } : {}),
+      modeId,
       options: { sandbox: { enabled: true, network: "restricted" } },
     };
   }
-  if (!modeId) return { supported: false };
   return {
     supported: true,
     modeId,
@@ -178,6 +160,16 @@ async function readCodexConfig(): Promise<string | null> {
   return readFile(join(home, "config.toml"), "utf8").catch(() => null);
 }
 
+async function readModes(paseo: Paseo, provider: string, listed: readonly HelperModeCandidate[] | undefined) {
+  if (listed) return listed;
+  try {
+    const result = await paseo.providers.listModes(provider);
+    return result.error ? undefined : result.modes;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function resolveHelperRestrictions(
   paseo: Paseo,
   provider: string,
@@ -185,17 +177,8 @@ export async function resolveHelperRestrictions(
   readConfig: () => Promise<string | null> = readCodexConfig,
   platform: NodeJS.Platform = process.platform,
 ): Promise<HelperRestrictions> {
-  let modes = listed;
-  if (!modes) {
-    try {
-      const result = await paseo.providers.listModes(provider);
-      modes = result.error ? undefined : result.modes;
-    } catch {
-      modes = undefined;
-    }
-  }
-  const restrictions = helperRestrictionsFor(provider, modes, platform);
-  if (!restrictions.supported || !isCodexFamily(provider, modes)) return restrictions;
+  const restrictions = helperRestrictionsFor(provider, await readModes(paseo, provider, listed), platform);
+  if (!restrictions.supported || provider !== "codex") return restrictions;
   const configToml = await readConfig().catch(() => null);
   if (!configToml) return restrictions;
   return { ...restrictions, mcpServers: { ...codexMcpOverrides(configToml, platform), ...restrictions.mcpServers } };
@@ -203,7 +186,8 @@ export async function resolveHelperRestrictions(
 
 export function restrictedHelperConfig(restrictions: Extract<HelperRestrictions, { supported: true }>) {
   return {
-    ...(restrictions.modeId ? { modeId: restrictions.modeId } : {}),
+    modeId: restrictions.modeId,
+    toolPolicy: { preapproved: [], unmatched: "deny", denyMessage: DENY_MESSAGE } satisfies HelperConfig["toolPolicy"],
     ...(restrictions.options ? { options: restrictions.options } : {}),
     ...(restrictions.mcpServers ? { mcpServers: restrictions.mcpServers } : {}),
   } as Record<string, unknown>;
@@ -238,7 +222,7 @@ export async function runRestrictedHelper(
 export function lowestThinkingOptionId(options: readonly { id: string }[] | undefined): string | undefined {
   if (!options?.length) return undefined;
   return ["off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]
-    .find((id) => options.some((option) => option.id === id)) ?? options[0]?.id;
+    .find((id) => options.some((option) => option.id === id));
 }
 
 export async function readRecapModelCatalog(paseo: Paseo, provider: string) {
@@ -246,14 +230,17 @@ export async function readRecapModelCatalog(paseo: Paseo, provider: string) {
   const enabled = snapshot.entries.filter((entry) => entry.enabled);
   const providers = enabled.map((entry) => entry.provider);
   const providerLabels = Object.fromEntries(enabled.flatMap((entry) => entry.label ? [[entry.provider, entry.label]] : []));
-  if (!provider) return { providers, providerLabels, models: [], error: null };
+  const unsupportedProviders = (await Promise.all(enabled.filter((entry) => entry.status === "ready").map(async (entry) =>
+    helperRestrictionsFor(entry.provider, await readModes(paseo, entry.provider, entry.modes)).supported ? [] : [entry.provider]))).flat();
+  if (!provider) return { providers, providerLabels, unsupportedProviders, models: [], error: null };
   const result = await paseo.providers.listModels(provider);
   if (result.error || !result.models) {
-    return { providers, providerLabels, models: [], error: result.error || "The provider did not return a model catalog." };
+    return { providers, providerLabels, unsupportedProviders, models: [], error: result.error || "The provider did not return a model catalog." };
   }
   return {
     providers,
     providerLabels,
+    unsupportedProviders,
     models: result.models.filter((model) => model.isSelectable !== false).map((model) => ({
       id: model.id,
       label: model.label,
@@ -264,6 +251,10 @@ export async function readRecapModelCatalog(paseo: Paseo, provider: string) {
   };
 }
 
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
 export function parseRecapOutput(
   raw: string,
   fallbackTitle: string,
@@ -272,20 +263,14 @@ export function parseRecapOutput(
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("The helper model returned an empty recap.");
   const unwrapped = trimmed.replace(/^```(?:json)?\s*\r?\n?/i, "").replace(/\r?\n?```\s*$/, "").trim();
-  const firstBrace = unwrapped.indexOf("{");
-  const lastBrace = unwrapped.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      const parsed = JSON.parse(unwrapped.slice(firstBrace, lastBrace + 1)) as { title?: unknown; summary?: unknown };
-      if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        const title = redact(typeof parsed.title === "string" && parsed.title.trim() ? parsed.title : fallbackTitle)
-          .replace(/\s+/g, " ").trim().slice(0, 120) || "작업 요약";
-        const summary = redact(parsed.summary).slice(0, 1200).trim();
-        if (summary) return { title, summary };
-      }
-    } catch {
-      // Fall back to plain text below.
-    }
+  const whole = parseJson(unwrapped);
+  if (whole !== undefined || unwrapped.startsWith("{") || /"summary"\s*:/.test(unwrapped)) {
+    const parsed = (whole ?? parseJson(unwrapped.slice(unwrapped.indexOf("{"), unwrapped.lastIndexOf("}") + 1)) ?? {}) as { title?: unknown; summary?: unknown };
+    const summary = typeof parsed.summary === "string" ? redact(parsed.summary).slice(0, 1200).trim() : "";
+    if (!summary) throw new Error("The helper model returned JSON without a recap summary.");
+    const title = redact(typeof parsed.title === "string" && parsed.title.trim() ? parsed.title : fallbackTitle)
+      .replace(/\s+/g, " ").trim().slice(0, 120) || "작업 요약";
+    return { title, summary };
   }
   const cleaned = redact(unwrapped);
   const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -302,11 +287,13 @@ async function readConversationRounds(
   direction: "after" | "tail",
   count: number,
   redact: (text: string) => string,
+  signal: JobSignal,
 ) {
   const messages: { seq: number; role: "user" | "assistant"; text: string }[] = [];
   let rounds = 0;
   let cursor: NonNullable<Parameters<TimelineHandle["refetch"]>[0]>["cursor"];
-  for (;;) {
+  for (let pages = 0; pages < MAX_TIMELINE_PAGES; pages++) {
+    signal.throwIfAborted();
     const page = await timeline.refetch({
       direction: direction === "tail" && cursor ? "before" : direction,
       projection: "projected",
@@ -323,17 +310,68 @@ async function readConversationRounds(
       if (item.type === "user_message") rounds += 1;
       if (direction === "after" && rounds > count) return messages;
       if (direction === "after" && rounds === 0) continue;
-      const cleaned = redact(item.text).slice(0, item.type === "user_message" ? 1500 : 1200);
+      const cleaned = redact(item.text.slice(0, MAX_RAW_MESSAGE_CHARS)).slice(0, item.type === "user_message" ? 1500 : 1200);
       if (cleaned) messages.push({ seq: entry.seqStart, role: item.type === "user_message" ? "user" : "assistant", text: cleaned });
       if (direction === "tail" && rounds === count) return messages.reverse();
     }
-    if (!(direction === "tail" ? page.hasOlder : page.hasNewer)) return direction === "tail" ? messages.reverse() : messages;
+    if (!(direction === "tail" ? page.hasOlder : page.hasNewer)) break;
     const next = direction === "tail" ? page.startCursor : page.endCursor;
     if (!next || (cursor && (next.epoch !== cursor.epoch || (direction === "tail" ? next.seq >= cursor.seq : next.seq <= cursor.seq)))) {
       throw new Error("Could not read the conversation.");
     }
     cursor = next;
   }
+  return direction === "tail" ? messages.reverse() : messages;
+}
+
+function buildPrompt(language: "ko" | "en" | undefined, title: string, files: readonly string[], messages: readonly Message[]) {
+  const langHint = language === "en"
+    ? "Write the title and summary in English."
+    : language === "ko"
+      ? "Write the title and summary in concise Korean."
+      : "Use the language of the user's messages.";
+  return [
+    "Summarize the following conversation into a concise work-context recap for future reference.",
+    langHint,
+    "Include: what was requested/changed, key decisions made, and any open items.",
+    "Preserve relevant technical terms and relative file names. Omit secrets, tokens, emails, IPs, and absolute paths.",
+    'Return ONLY valid JSON: {"title":"...","summary":"..."}',
+    "",
+    JSON.stringify({ currentTitle: title || null, files, messages }),
+  ].join("\n");
+}
+
+// Keep the first request and then the newest messages that still fit. Costs are measured after JSON escaping.
+function fitMessages([first, ...rest]: Message[], budget: number) {
+  if (!first) return [];
+  const cost = (message: Message) => JSON.stringify(message).length + 1;
+  let { text } = first;
+  let remaining = budget - cost(first);
+  while (text && remaining < 0) {
+    text = text.slice(0, remaining);
+    remaining = budget - cost({ ...first, text });
+  }
+  if (!text) return [];
+  const kept: Message[] = [];
+  for (const message of rest.reverse()) {
+    remaining -= cost(message);
+    if (remaining < 0) break;
+    kept.unshift(message);
+  }
+  return [{ ...first, text }, ...kept];
+}
+
+function untilAborted<T>(work: Promise<T>, signal: JobSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    signal.addEventListener("abort", abort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function defaultDeleteHelper(agentId: string): Promise<void> {
@@ -349,41 +387,51 @@ export interface RecapSummarizerDeps {
   readSettings: () => RecapSettings;
   extractFiles: (entries: readonly { item: unknown }[], cwd: string | null) => string[];
   redact: (text: string) => string;
+  isSafe: (text: string) => boolean;
   helperDirectory: string;
   deleteHelper?: (agentId: string) => Promise<void>;
   timeoutMs?: number;
+  resultTtlMs?: number;
+}
+
+interface RecapJob {
+  id: string;
+  controller: { readonly signal: AbortSignal; abort(reason?: unknown): void };
+  state: RecapSummarizeState;
 }
 
 export function createRecapSummarizer(deps: RecapSummarizerDeps) {
-  const jobs = new Map<string, RecapSummarizeState>();
+  const jobs = new Map<string, RecapJob>();
+  const active = new Set<Promise<void>>();
+  // Resources that finish being created after their job ended. They no longer hold a job slot.
+  const reclaiming = new Set<Promise<void>>();
   const deleteHelper = deps.deleteHelper ?? defaultDeleteHelper;
+  const timeoutMs = deps.timeoutMs ?? JOB_TIMEOUT_MS;
 
-  function pruneJobs() {
-    if (jobs.size <= MAX_JOBS) return;
-    for (const [key, value] of jobs) {
-      if (value.state !== "running") {
-        jobs.delete(key);
-        if (jobs.size <= MAX_JOBS) break;
-      }
+  async function openSource(agentId: string, paseo: Paseo) {
+    const source = await session(paseo, agentId);
+    if (isChildSession(source.agent) || source.agent.background || source.agent.internal) {
+      throw new Error("Child or background conversations cannot be summarized.");
     }
-  }
-
-  async function summarize(
-    agentId: string,
-    paseo: Paseo,
-    language?: "ko" | "en",
-  ): Promise<Extract<RecapSummarizeState, { state: "done" }>> {
     const config = deps.readSettings();
     if (!config.enabled) throw new Error("Session recaps are disabled in settings.");
+    const { provider, model } = config.customModel ? config : source.agent;
+    return { config, provider, model, ...source };
+  }
+
+  type Source = Awaited<ReturnType<typeof openSource>>;
+  async function confirmSource(agentId: string, paseo: Paseo, expected: Pick<Source, "context" | "provider" | "model">) {
+    const latest = await openSource(agentId, paseo);
+    if (!sameContext(expected.context, latest.context)) throw new Error("The conversation moved to another workspace. Try again.");
+    if (latest.provider !== expected.provider || latest.model !== expected.model) throw new Error("The recap model changed. Try again.");
+  }
+
+  async function prepare(agentId: string, paseo: Paseo, signal: JobSignal, language?: "ko" | "en") {
+    const { config, provider, model, handle: source, context, agent: original } = await openSource(agentId, paseo);
+    if (!context.projectId) throw new Error("AI recaps are available only for conversations that belong to a project.");
     if (config.customModel && (!config.provider || !config.model)) {
       throw new Error("Choose a subscription CLI provider and model in Recaps settings first.");
     }
-    const { handle: source, context, agent: original } = await session(paseo, agentId);
-    if (isChildSession(original) || original.background || original.internal) {
-      throw new Error("Child or background conversations cannot be summarized.");
-    }
-    const provider = config.customModel ? config.provider : original.provider;
-    const model = config.customModel ? config.model : original.model;
     if (!provider || !model) throw new Error("No CLI provider or model is configured for this conversation.");
 
     const providers = await paseo.providers.snapshot();
@@ -400,42 +448,93 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       : original.effectiveThinkingOptionId ?? original.thinkingOptionId ?? undefined;
     if (config.disableThinking) {
       const catalog = await paseo.providers.listModels(provider);
-      const selected = catalog.models?.find((entry) => entry.id === model);
-      thinkingOptionId = lowestThinkingOptionId(selected?.thinkingOptions) ?? thinkingOptionId;
-    }
-
-    const [first, recent, tail] = await Promise.all([
-      readConversationRounds(source.timeline, "after", 1, deps.redact),
-      readConversationRounds(source.timeline, "tail", 5, deps.redact),
-      source.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 }),
-    ]);
-    const messages = [...new Map([...first, ...recent].map((m) => [m.seq, m])).values()]
-      .sort((a, b) => a.seq - b.seq)
-      .map(({ role, text }) => ({ role, text }));
-    if (messages.length === 0) throw new Error("This conversation has no messages to summarize.");
-    const files = tail.error ? [] : deps.extractFiles(tail.entries, context.cwd);
-
-    // Use a neutral background workspace when a projectId is available so project instructions do not bloat the helper.
-    let ephemeralWorkspace: Awaited<ReturnType<Paseo["workspaces"]["create"]>> | null = null;
-    let helperHostWorkspace = paseo.workspaces.ref(context.workspaceId);
-    if (context.projectId) {
-      try {
-        await mkdir(deps.helperDirectory, { recursive: true });
-        ephemeralWorkspace = await paseo.workspaces.create({
-          source: { kind: "directory", path: deps.helperDirectory, projectId: context.projectId },
-          background: true,
-          title: "Session recap helper",
-        } as Parameters<Paseo["workspaces"]["create"]>[0]);
-        helperHostWorkspace = ephemeralWorkspace;
-      } catch {
-        ephemeralWorkspace = null;
+      const selected = catalog.error ? undefined : catalog.models?.find((entry) => entry.id === model);
+      if (!selected) throw new Error(`Could not check the thinking levels of "${provider}/${model}".`);
+      thinkingOptionId = lowestThinkingOptionId(selected.thinkingOptions);
+      if (selected.thinkingOptions?.length && !thinkingOptionId) {
+        throw new Error(`No known low thinking level for "${provider}/${model}". Turn off minimal thinking in Recaps settings or choose another model.`);
       }
     }
 
-    let helper: AgentHandle | undefined;
-    let summaryResult: { title: string; summary: string };
+    const [first, recent, tail] = await Promise.all([
+      readConversationRounds(source.timeline, "after", 1, deps.redact, signal),
+      readConversationRounds(source.timeline, "tail", 5, deps.redact, signal),
+      source.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 }),
+    ]);
+    const files = tail.error ? [] : deps.extractFiles(tail.entries, context.cwd);
+    const title = deps.redact(original.title ?? "").slice(0, 120).trim();
+    const collected = [...new Map([...first, ...recent].map((m) => [m.seq, m])).values()]
+      .sort((a, b) => a.seq - b.seq)
+      .map(({ role, text }) => ({ role, text }));
+    const sentFiles = [...files];
+    while (sentFiles.length && buildPrompt(language, title, sentFiles, []).length > MAX_INPUT_CHARS / 2) sentFiles.pop();
+    const messages = fitMessages(collected, MAX_INPUT_CHARS - buildPrompt(language, title, sentFiles, []).length);
+    if (messages.length === 0) throw new Error("This conversation has no messages to summarize.");
+    if ((title && !deps.isSafe(title)) || !messages.every(({ text }) => deps.isSafe(text))) {
+      throw new Error("The conversation contains sensitive text that could not be removed. Nothing was sent.");
+    }
+
+    await confirmSource(agentId, paseo, { context, provider, model });
+    return {
+      context, projectId: context.projectId, provider, model, restrictions, thinkingOptionId, files,
+      prompt: buildPrompt(language, title, sentFiles, messages), fallbackTitle: title || messages[0]!.text.slice(0, 60),
+    };
+  }
+
+  async function cleanUp(workspace: HelperWorkspace, helper: AgentHandle | undefined) {
+    const problems: string[] = [];
     try {
-      helper = await helperHostWorkspace.agents.create({
+      const { archivedAt, error } = await untilAborted(workspace.archive(), Signals.timeout(CLEANUP_TIMEOUT_MS));
+      if (error || !archivedAt) problems.push(`Could not archive the temporary workspace: ${error || "not archived"}.`);
+    } catch (error) {
+      problems.push(`Could not archive the temporary workspace: ${errorText(error)}.`);
+    }
+    if (helper) {
+      try { await deleteHelper(helper.id); }
+      catch (error) { problems.push(`Could not delete the recap helper: ${errorText(error)}.`); }
+    }
+    if (problems.length === 0) return null;
+    console.warn(`[paseo-smem] recap helper cleanup incomplete (workspace ${workspace.id}${helper ? `, agent ${helper.id}` : ""})`);
+    return problems.join(" ");
+  }
+
+  // Ends with the job, but still cleans up a resource that is created too late.
+  async function createWithin<T>(creating: Promise<T>, signal: JobSignal, reclaim: (late: T) => Promise<unknown>) {
+    try {
+      return await untilAborted(creating, signal);
+    } catch (error) {
+      const late = creating.then(reclaim, () => {}).then(() => { reclaiming.delete(late); });
+      reclaiming.add(late);
+      throw error;
+    }
+  }
+
+  async function summarize(
+    agentId: string,
+    paseo: Paseo,
+    signal: JobSignal,
+    language?: "ko" | "en",
+  ): Promise<Extract<RecapSummarizeState, { state: "done" }>> {
+    const { context, projectId, provider, model, restrictions, thinkingOptionId, files, prompt, fallbackTitle } =
+      await untilAborted(prepare(agentId, paseo, signal, language), signal);
+
+    // Use a neutral background workspace so project instructions do not bloat the helper.
+    await mkdir(deps.helperDirectory, { recursive: true });
+    signal.throwIfAborted();
+    const workspace = await createWithin(paseo.workspaces.create({
+      source: { kind: "directory", path: deps.helperDirectory, projectId },
+      background: true,
+      title: "Session recap helper",
+    } as Parameters<Paseo["workspaces"]["create"]>[0]), signal,
+    async (late) => { if (late.id !== context.workspaceId) await cleanUp(late, undefined); });
+    if (workspace.id === context.workspaceId) throw new Error("Could not create a separate workspace for the recap helper.");
+
+    let helper: AgentHandle | undefined;
+    let recap: { title: string; summary: string } | undefined;
+    let failure: unknown;
+    try {
+      signal.throwIfAborted();
+      helper = await createWithin(workspace.agents.create({
         config: {
           provider: `${provider}/${model}`,
           systemPrompt: SYSTEM_PROMPT,
@@ -445,65 +544,68 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
         background: true,
         title: "Session recap generator",
         labels: { "smem-auto": "off", [RECAP_HELPER_LABEL]: RECAP_HELPER_PURPOSE },
-      });
+      }), signal, (late) => cleanUp(workspace, late));
+      // The user may have changed settings or moved the conversation while the helper was created.
+      await untilAborted(confirmSource(agentId, paseo, { context, provider, model }), signal);
+      signal.throwIfAborted();
 
-      const langHint = language === "en"
-        ? "Write the title and summary in English."
-        : language === "ko"
-          ? "Write the title and summary in concise Korean."
-          : "Use the language of the user's messages.";
-      const prompt = [
-        "Summarize the following conversation into a concise work-context recap for future reference.",
-        langHint,
-        "Include: what was requested/changed, key decisions made, and any open items.",
-        "Preserve relevant technical terms and relative file names. Omit secrets, tokens, emails, IPs, and absolute paths.",
-        'Return ONLY valid JSON: {"title":"...","summary":"..."}',
-        "",
-        JSON.stringify({ currentTitle: original.title ?? null, files, messages }),
-      ].join("\n");
-
-      const result = await runRestrictedHelper(helper, prompt, deps.timeoutMs ?? RECAP_TIMEOUT_MS);
+      const result = await untilAborted(runRestrictedHelper(helper, prompt, timeoutMs), signal);
       if (result.status !== "idle") {
         throw new Error(result.error || `Recap generation ended with status: ${result.status}.`);
       }
-      summaryResult = parseRecapOutput(result.lastMessage ?? "", original.title?.trim() || messages[0]!.text.slice(0, 60), deps.redact);
-    } finally {
-      if (ephemeralWorkspace) {
-        await ephemeralWorkspace.archive().catch(() => {});
-      } else if (helper) {
-        await helper.archive().catch(() => {});
-      }
-      if (helper) {
-        await deleteHelper(helper.id).catch((error: unknown) => {
-          console.warn(`[paseo-smem] could not delete recap helper ${helper?.id}: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      }
+      recap = parseRecapOutput(result.lastMessage ?? "", fallbackTitle, deps.redact);
+    } catch (error) {
+      failure = error;
     }
+    const cleanupError = await cleanUp(workspace, helper);
+    if (!recap) throw new Error([errorText(failure), cleanupError].filter(Boolean).join(" "));
 
-    return {
-      state: "done",
-      title: summaryResult.title,
-      summary: summaryResult.summary,
-      files,
-      provider,
-      model,
-    };
+    return { state: "done", title: recap.title, summary: recap.summary, files, provider, model, cleanupError };
+  }
+
+  async function run(agentId: string, job: RecapJob, paseo: Paseo, language?: "ko" | "en") {
+    const signal = Signals.any([job.controller.signal, Signals.timeout(timeoutMs)]);
+    try {
+      job.state = await summarize(agentId, paseo, signal, language);
+    } catch (error) {
+      job.state = { state: "error", error: errorText(error) };
+    }
+    setTimeout(() => { if (jobs.get(agentId) === job) jobs.delete(agentId); }, deps.resultTtlMs ?? RESULT_TTL_MS).unref();
   }
 
   return {
-    request(input: { agentId: string; action: "start" | "status"; language?: "ko" | "en" }, paseo: Paseo): RecapSummarizeState {
-      const { agentId, action, language } = input;
-      if (action === "status") return jobs.get(agentId) ?? { state: "idle" };
+    request(input: RecapSummarizeInput, paseo: Paseo): RecapSummarizeState {
+      const { agentId } = input;
       const existing = jobs.get(agentId);
-      if (existing?.state === "running") return existing;
-      pruneJobs();
-      const pending: RecapSummarizeState = { state: "running" };
-      jobs.set(agentId, pending);
-      void summarize(agentId, paseo, language).then(
-        (done) => { jobs.set(agentId, done); },
-        (error: unknown) => { jobs.set(agentId, { state: "error", error: error instanceof Error ? error.message : String(error) }); },
-      );
-      return pending;
+      if (input.action === "start") {
+        if (existing?.state.state === "running") return existing.state;
+        if (active.size >= MAX_RUNNING_JOBS) {
+          return { state: "error", error: "Other AI recaps are still running. Try again when they finish." };
+        }
+        const id = randomUUID();
+        const job: RecapJob = { id, controller: new AbortController(), state: { state: "running", jobId: id } };
+        jobs.set(agentId, job);
+        const running = run(agentId, job, paseo, input.language).finally(() => { active.delete(running); });
+        active.add(running);
+        return job.state;
+      }
+      if (existing?.id !== input.jobId) return { state: "idle" };
+      if (input.action === "status") return existing.state;
+      existing.controller.abort();
+      jobs.delete(agentId);
+      return { state: "idle" };
+    },
+    // Keeps the job so its next status request reports why it stopped.
+    cancelAll() {
+      for (const { controller } of jobs.values()) controller.abort(new Error("Recap settings changed. Generate the recap again."));
+    },
+    async dispose() {
+      for (const { controller } of jobs.values()) controller.abort();
+      jobs.clear();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const limit = new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS); });
+      await Promise.race([Promise.allSettled(active).then(() => Promise.allSettled(reclaiming)), limit]);
+      clearTimeout(timer);
     },
   };
 }

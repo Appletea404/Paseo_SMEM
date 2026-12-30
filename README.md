@@ -70,8 +70,8 @@ You can save **work-context recaps for selected conversations** in a table separ
 - **Minimal token and latency impact:** Session recaps are never injected automatically into a new conversation’s system prompt. Agents retrieve up to five matching recaps for the current project (or workspace when there is no project) only on demand via `memory_recap_lookup`.
 - **Two ways to save:**
   - Select **Recap & Archive** above the composer to generate an editable draft with zero extra LLM calls (from recent requests, touched files, and the latest outcome), then choose **Save & Archive** or **Save only**.
-  - Select **Generate with AI** in the popover to run a tool-restricted background helper via a subscription CLI already signed into Paseo (`Claude`, `Codex`, `OMP`, `Antigravity`) with no separate API key (custom CLI model and minimal thinking can be configured in Settings), or run `/recap` to ask the active agent directly.
-- **Automatic retention:** Recaps older than your selected retention period (30, 60, or 90 days) are removed automatically.
+  - Select **Generate with AI** in the popover to run a tool-restricted background helper via a subscription CLI already signed into Paseo (`Claude`, `Codex`, `OMP`, `Antigravity`) with no separate API key (custom CLI model and minimal thinking can be configured in Settings), or run `/recap` to ask the active agent directly. AI generation works only for conversations that belong to a project, and only with providers whose tool permissions can be restricted. Other providers are marked as unsupported in Settings.
+- **Automatic retention:** Recaps older than your selected retention period (30, 60, or 90 days) are hidden from lookup immediately and deleted on the next save.
 
 ## Attach an existing agent
 

@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, posix, relative } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { parentAgentLabel } from "../shared/agents.ts";
 import {
   defaultRecapSettings, recapDelete, recapDraft, recapLookupInput, recapModels, recapSave, recapSavedItem,
-  recapSaveToolInput, recapSearch, recapSettings, recapSettingsChanged, recapSummarize,
-  type RecapEntry, type RecapSettings,
+  recapSaveToolInput, recapSearch, recapSettings, recapSettingsChanged, recapSummarize, RECAP_REQUEST_PREFIX,
+  type RecapEntry, type RecapScope, type RecapSettings,
 } from "../shared/recaps.ts";
-import { autoEligible, isChildSession } from "./auto-memory.ts";
+import { autoEligible, currentInteraction, isChildSession } from "./auto-memory.ts";
 import { session } from "./context.ts";
 import { createRecapSummarizer, readRecapModelCatalog, recapHelperDirectory } from "./recap-helper.ts";
 import { readRuntimeConfig, writeRuntimeConfig } from "./runtime.ts";
@@ -16,18 +17,53 @@ type Paseo = Parameters<typeof session>[0];
 type Handle = Awaited<ReturnType<typeof session>>["handle"];
 type TimelinePage = Awaited<ReturnType<Handle["timeline"]["refetch"]>>;
 type Entry = TimelinePage["entries"][number];
-type RecapScope = { kind: "project" | "workspace"; id: string };
+type Agent = Awaited<ReturnType<typeof session>>["agent"];
 type DatabaseHandle = { db: DatabaseSync; generation: string };
 
 const DAY_MS = 86_400_000;
-const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\p{Zl}\p{Zp}]/u;
-const SECRET_KEYWORDS = /\b(?:password|passphrase|private[ _-]?key|api[ _-]?key|secret[ _-]?key|access[ _-]?token|refresh[ _-]?token)\b\s*[:=]\s*\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
-const SECRET_PREFIXES = /\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}\b/g;
-const BEARER_TOKEN = /\bBearer\s+[\w._~+/=-]{12,}/gi;
-const EMAIL_PATTERN = /\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi;
-const IPV4_PATTERN = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const ABS_PATH_PATTERN = /(?:[a-zA-Z]:[\\/][^\s"'`<>|]+|\\\\[^\s"'`<>|]+)/g;
-const LONG_BLOB = /\b[A-Za-z0-9+/=-]{48,}\b/g;
+const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\p{Zl}\p{Zp}]/gu;
+const PASEO_TAG = /<\/?paseo-(?:system|message)\b[^<>\n]*>?/gi;
+const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g;
+const PEM_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+// A quoted value ends at its closing quote, or at the end of the line when the quote is never closed.
+const QUOTED = String.raw`\\"[^"\n]*"?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[“‘][^”’\n]*[”’]?`;
+const PATH_NAME = String.raw`[^\s\\/:*?"'\x60<>|]+`;
+// Folder names may contain spaces before a separator, and a file name may contain them before its extension.
+const PATH_REST = String.raw`(?:${PATH_NAME}(?: ${PATH_NAME}){0,3}[\\/]+)*` +
+  String.raw`(?:${PATH_NAME}(?: ${PATH_NAME}){0,5}?\.(?=\d*[A-Za-z])[A-Za-z0-9]{1,10}(?!\w|\.\w)|(?:${PATH_NAME})?)`;
+// Redaction and validation share this table. Order matters: Bearer tokens must be replaced before "token: ..." values.
+const SENSITIVE: readonly (readonly [pattern: RegExp, replacement: string])[] = [
+  [/\bBearer\s+[\w.~+/=-]{12,}/gi, "Bearer [redacted]"],
+  [new RegExp(String.raw`(?:password|passwd|passphrase|secret|credentials?|private[ _-]?key|api[ _-]?key|access[ _-]?key|token)\\?["']?\s*[:=]\s*(?:${QUOTED}|\S+)`, "gi"), "[redacted]"],
+  [new RegExp(String.raw`(?:비밀\s*번호|비번|패스워드|인증\s*(?:토큰|번호)|(?:개인|비밀|API)\s*키|주민\s*등록(?:\s*번호)?)\s*` +
+    String.raw`(?:(?:\\?["']\s*)?[:=]\s*(?:${QUOTED}|\S+)|(?:은|는|이|가)\s*(?:${QUOTED})|(?=["'“‘][^"'”’\n]*\d)(?:${QUOTED})|(?:(?:은|는|이|가)\s*)?(?=[\x21-\x7e]*\d)[\x21-\x7e]{4,})`, "gi"), "[redacted]"],
+  [/\b\d{6}-[1-8]\d{6}\b/g, "[redacted]"],
+  [/\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}/gi, "[redacted]"],
+  [/(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, "[redacted]"],
+  [/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[redacted]"],
+  [new RegExp(String.raw`(?:\b[a-z]:[\\/]+|\\\\+)${PATH_REST}`, "gi"), "[path]"],
+  [new RegExp(String.raw`(?<![\w.~@-])(?:~|(?:\/[a-z])?\/(?:home|Users|root|etc|var|opt|usr|tmp|mnt|srv|private|Volumes|Library|Applications|media))\/${PATH_REST}`, "g"), "[path]"],
+  // Any other absolute path with two or more parts. Relative paths, URLs and lists such as "요청/응답/검증" have a character before the slash.
+  [new RegExp(String.raw`(?:\bfile:\/\/|(?<![\p{L}\p{N}_.~@/+#%$\])}*\-]))\/${PATH_NAME}\/(?=${PATH_NAME})${PATH_REST}`, "gu"), "[path]"],
+  [/(?<![\w+/=-])(?=[\w+/=-]*\d)[\w+/=-]{48,}/g, "[redacted]"],
+];
+// The recap itself must be what gets saved, so "작업 요약 화면을 고치고 결과를 저장해줘" or "Save the patch. Review the recap button." do not match.
+const RECAP_ASKED_KO = new RegExp(
+  String.raw`(?:(?:작업|세션|대화|맥락)(?:(?!고\s|파일|문서|코드)[^\n.!?]){0,20}요약(?:본|문)?|\b(?:recap|memory_recap_save|(?:session|conversation) summary)\b)` +
+  String.raw`(?:\s*(?:내용|결과))?\s*(?:을|를|도|만|으로|로|에|해서|하여|하고|한\s*(?:내용|결과|것|걸|뒤|다음|후)(?:을|를|에)?|해\s*(?:주시고|주고|줘|주세요)[.,!]?|해)?\s*` +
+  String.raw`(?:(?:간단히|간결하게|간략히|짧게|자세히|잘|꼭|좀|하나|지금|바로|다시|먼저|이제|그리고|한국어로|영어로|도구로|memory_recap_save(?:로)?|(?:DB|SQLite|데이터베이스|(?:장기\s*)?기억|메모리)에)\s*)*` +
+  String.raw`(?:(?:(?:저장|기록|save)\s*(?:(?:을|좀)\s*)?해|남겨)\s*(?:(?:줘|주세요|주십시오|주시겠|주실래|줄래|둬|두세요|놔|놓으세요)(?!야|서|도|라고|라는)|요?\s*(?:[.!?~,\n]|$))|` +
+  String.raw`(?:저장|기록)\s*(?:하세요|하십시오|하자)(?!라고|라는)|남기세요|(?:저장|기록)\s*(?:을\s*)?부탁)`, "i");
+const SESSION_EN = String.raw`(?:this|the|our)\s+(?:current\s+)?(?:session|conversation|chat|thread|work)\b`;
+const RECAP_OBJECT_EN = String.raw`(?:(?:an?|the|this|that|my|our|your)\s+)?(?:(?:current|new|short|brief|quick|concise|detailed|full|session|conversation|work)\s+){0,3}(?:recap|(?<=\b(?:session|conversation|work)\s+)summary|summary\s+of\s+${SESSION_EN})\b`;
+const RECAP_ASKED_EN = new RegExp(
+  String.raw`(?:^|[.!?\n])\s*(?:(?:ok|okay|now|then|also|and)\b,?\s*)*(?:please,?\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?` +
+  String.raw`(?:(?:save|store)\s+${RECAP_OBJECT_EN}(?=\s*(?:$|[.!?,;\n])|\s+(?:of|for|now|please|before|with|and|about|from|(?:to|in)\s+(?:the\s+)?(?:memory|db|database|sqlite))\b)|` +
+  String.raw`(?:(?:write|create|make|generate|prepare)\s+${RECAP_OBJECT_EN}|recap\s+(?:${SESSION_EN}|this|it|everything)|summari[sz]e\s+${SESSION_EN})` +
+  // Only a phrase may follow the object, never another noun as in "a recap parser".
+  String.raw`(?:\s+(?:briefly|concisely|please|now|so\s+far)\b)?(?:\s+(?:of|for|about|from|with|in|covering|including)\b(?:(?!\band\b)[^.!?\n]){0,60})?[.,]?\s*\b(?:and\s+then|and|then)\s+(?:save|store)\s+(?:it|this|that)\b(?!\s+(?:to|as|in|into)\b(?!\s+(?:the\s+)?(?:memory|db|database|sqlite)\b)))`, "i");
+const RECAP_DECLINED = /(?:저장|요약|기록)(?:은|는|을|를)?\s*(?:하지(?:는|도|만)?\s*(?:마|말|않)|하면\s*안|안\s*(?:해|할)|금지|취소|중단|그만|필요\s*없)|남기지(?:는|도|만)?\s*(?:마|말|않)|\b(?:do not|don['’]?t|never|cancel|skip|stop|no need to)\s+(?:(?:ever|the|this|that|an?|any|my|our|session|conversation|work)\s+){0,3}(?:sav(?:e|ing)|stor(?:e|ing)|recap|summar\w*)/i;
+const RECAP_CANCELED = /^\s*(?:아니(?:요|야)?[,.]?\s*)?(?:방금\s*)?(?:요청(?:은|을)?\s*)?(?:취소|그만|중단|멈춰|하지(?:는|도|만)?\s*(?:마|말)|(?:please\s+)?(?:cancel|stop|never\s*mind)\b)/i;
 
 function foldCase(text: string) {
   return text.toLowerCase().replaceAll("ς", "σ");
@@ -44,30 +80,25 @@ function recapFtsFilter(query: string) {
 
 export function safeRecapText(text: string) {
   const plain = text.normalize("NFKC");
-  if (!plain.trim() || CONTROL_CHARS.test(plain)) return false;
-  if (/<\/?paseo-(?:system|message)\b/i.test(plain)) return false;
-  if (SECRET_KEYWORDS.test(plain)) return false;
-  if (new RegExp(SECRET_PREFIXES.source, "i").test(plain)) return false;
-  if (new RegExp(BEARER_TOKEN.source, "i").test(plain)) return false;
-  if (new RegExp(EMAIL_PATTERN.source, "i").test(plain)) return false;
-  if (new RegExp(IPV4_PATTERN.source).test(plain)) return false;
-  if (new RegExp(ABS_PATH_PATTERN.source).test(plain)) return false;
-  return true;
+  return Boolean(plain.trim()) && plain.search(CONTROL_CHARS) < 0 && plain.search(PASEO_TAG) < 0 &&
+    plain.search(PEM_BEGIN) < 0 && SENSITIVE.every(([pattern]) => plain.search(pattern) < 0);
+}
+
+function redactPrivateKeys(text: string) {
+  const [before = "", ...blocks] = text.split(PEM_BEGIN);
+  return before + blocks.map((block) => {
+    const end = PEM_END.exec(block);
+    if (end) return `[redacted]${block.slice(end.index + end[0].length)}`;
+    // Without an END line, drop any headers and then the key body up to the next blank line.
+    const body = block.replace(/^\s*(?:[A-Za-z-]+:[^\n]*\n\s*)*/, "");
+    const blank = body.search(/\n\s*\n/);
+    return `[redacted]${blank < 0 ? "" : body.slice(blank)}`;
+  }).join("");
 }
 
 export function redactRecapText(text: string) {
-  return text
-    .normalize("NFKC")
-    .replace(CONTROL_CHARS, " ")
-    .replace(/<\/?paseo-(?:system|message)\b[^>]*>/gi, "")
-    .replace(SECRET_KEYWORDS, "[redacted]")
-    .replace(SECRET_PREFIXES, "[redacted]")
-    .replace(BEARER_TOKEN, "Bearer [redacted]")
-    .replace(EMAIL_PATTERN, "[redacted]")
-    .replace(IPV4_PATTERN, "[redacted]")
-    .replace(ABS_PATH_PATTERN, "[path]")
-    .replace(LONG_BLOB, "[redacted]")
-    .trim();
+  const plain = text.normalize("NFKC").replace(CONTROL_CHARS, " ").replace(PASEO_TAG, "");
+  return SENSITIVE.reduce((value, [pattern, replacement]) => value.replace(pattern, replacement), redactPrivateKeys(plain)).trim();
 }
 
 export function initRecapSchema(db: DatabaseSync) {
@@ -107,16 +138,15 @@ export function readRecapSettings(configPath: string): RecapSettings {
 function normalizeFilePath(raw: unknown, cwd: string | null) {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || CONTROL_CHARS.test(trimmed)) return undefined;
+  if (!trimmed) return undefined;
   let candidate = trimmed;
   if (isAbsolute(trimmed)) {
     if (!cwd) return undefined;
-    const rel = relative(cwd, trimmed);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-    candidate = rel;
+    candidate = relative(cwd, trimmed);
   }
-  const normalized = candidate.split(sep).join("/").replace(/^\.\//, "");
-  if (!normalized || normalized.length > 260 || !safeRecapText(normalized)) return undefined;
+  const normalized = posix.normalize(candidate.replaceAll("\\", "/"));
+  if (/^(?:\.{1,2}(?:\/|$)|\/|[a-z]:)/i.test(normalized)) return undefined;
+  if (normalized.length > 260 || !safeRecapText(normalized)) return undefined;
   return normalized;
 }
 
@@ -169,6 +199,43 @@ function isSyntheticEntry({ item }: Entry) {
     /^paseo-(?:system|agent-message|change-request):/.test(item.callId));
 }
 
+function asksForRecap(text: string) {
+  if (text.length > 500) return false;
+  // Quoted wording is being discussed, not requested.
+  const plain = text.replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|`[^`\n]*`|(?<!\w)'[^'\n]*'(?!\w)/g, " ");
+  return RECAP_ASKED_KO.test(plain) || RECAP_ASKED_EN.test(plain);
+}
+
+// Later messages in the turn win, so a refusal also cancels an earlier /recap.
+function recapRequested(turn: readonly Entry[]) {
+  let requested = false;
+  for (const entry of turn) {
+    if (!isUserMessage(entry) || entry.item.type !== "user_message") continue;
+    const { text, clientMessageId } = entry.item;
+    if (clientMessageId?.startsWith(RECAP_REQUEST_PREFIX)) requested = true;
+    else if (RECAP_DECLINED.test(text) || (requested && RECAP_CANCELED.test(text))) requested = false;
+    else if (asksForRecap(text)) requested = true;
+  }
+  return requested;
+}
+
+function eligible(agent: Agent) {
+  return !isChildSession(agent) && !agent.background && !agent.internal;
+}
+
+function isBusy(agent: Agent) {
+  return agent.status === "initializing" || agent.status === "running" || Boolean(agent.activeTurn) || Boolean(agent.nextTurnPending) ||
+    (agent.waitingOn ?? agent.backgroundWork?.count ?? 0) > 0;
+}
+
+async function archiveBlocker(paseo: Paseo, agent: Agent) {
+  if (isBusy(agent)) return "busy" as const;
+  const children = await paseo.agents.list({
+    filter: { labels: { [parentAgentLabel]: agent.id } }, includeBackground: true, page: { limit: 1 },
+  });
+  return children.entries.length ? "has_children" as const : undefined;
+}
+
 function extractFiles(entries: readonly { item: unknown }[], cwd: string | null) {
   const found: string[] = [];
   for (const entry of entries) {
@@ -187,33 +254,42 @@ export class RecapStore {
     this.access = access;
   }
 
-  private sweep(db: DatabaseSync, retentionDays: number, now: number) {
-    db.prepare("DELETE FROM session_recaps WHERE created_at_ms <= ?").run(now - retentionDays * DAY_MS);
+  private sweep(db: DatabaseSync, hostId: string, retentionDays: number, now: number) {
+    db.prepare("DELETE FROM session_recaps WHERE host_id = ? AND created_at_ms <= ?").run(hostId, now - retentionDays * DAY_MS);
   }
 
   save(input: {
+    generation: string; requestId?: string;
     hostId: string; scope: RecapScope; agentId: string; turnId?: string;
     title: string; summary: string; files: string[]; origin: "manual" | "agent";
     retentionDays: number; now: number;
-  }): { status: "saved"; id: string } | { status: "unavailable" } {
+  }): { status: "saved"; id: string } | { status: "unavailable" | "conflict" } {
     const handle = this.access();
     if (!handle) return { status: "unavailable" };
+    if (handle.generation !== input.generation) return { status: "conflict" };
     const { db } = handle;
     db.exec("BEGIN IMMEDIATE");
     try {
-      this.sweep(db, input.retentionDays, input.now);
+      this.sweep(db, input.hostId, input.retentionDays, input.now);
       const filesJson = JSON.stringify(input.files);
-      if (input.origin === "agent" && input.turnId) {
-        const existing = db.prepare("SELECT id FROM session_recaps WHERE agent_id = ? AND turn_id = ? AND origin = 'agent'")
-          .get(input.agentId, input.turnId);
-        if (existing) {
-          db.prepare("UPDATE session_recaps SET title = ?, summary = ?, files = ?, created_at_ms = ? WHERE id = ?")
-            .run(input.title, input.summary, filesJson, input.now, String(existing.id));
-          db.exec("COMMIT");
-          return { status: "saved", id: String(existing.id) };
+      const existing = input.requestId
+        ? db.prepare("SELECT id, host_id, agent_id FROM session_recaps WHERE id = ?").get(input.requestId)
+        : input.turnId
+          ? db.prepare("SELECT id, host_id, agent_id FROM session_recaps WHERE host_id = ? AND agent_id = ? AND turn_id = ? AND origin = 'agent'")
+            .get(input.hostId, input.agentId, input.turnId)
+          : undefined;
+      if (existing) {
+        if (existing.host_id !== input.hostId || existing.agent_id !== input.agentId) {
+          db.exec("ROLLBACK");
+          return { status: "conflict" };
         }
+        db.prepare(`UPDATE session_recaps SET scope_kind = ?, scope_id = ?, title = ?, summary = ?, files = ?, origin = ?, created_at_ms = ?
+          WHERE id = ?`)
+          .run(input.scope.kind, input.scope.id, input.title, input.summary, filesJson, input.origin, input.now, String(existing.id));
+        db.exec("COMMIT");
+        return { status: "saved", id: String(existing.id) };
       }
-      const id = randomUUID();
+      const id = input.requestId ?? randomUUID();
       db.prepare(`INSERT INTO session_recaps (id, host_id, scope_kind, scope_id, agent_id, turn_id, title, summary, files, origin, created_at_ms)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, input.hostId, input.scope.kind, input.scope.id, input.agentId, input.turnId ?? null, input.title, input.summary, filesJson, input.origin, input.now);
@@ -222,18 +298,17 @@ export class RecapStore {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
-  lookup(hostId: string, scope: RecapScope, query: string, limit: number, retentionDays: number, now: number) {
+  lookup(generation: string, hostId: string, scope: RecapScope, query: string, limit: number, retentionDays: number, now: number) {
     const handle = this.access();
-    if (!handle) return [];
+    if (!handle || handle.generation !== generation) return [];
     const { db } = handle;
-    db.exec("BEGIN IMMEDIATE");
+    db.exec("BEGIN");
     try {
-      this.sweep(db, retentionDays, now);
       const filter = recapFtsFilter(query);
       const rows = db.prepare(`SELECT id, scope_kind, scope_id, agent_id, title, summary, files, origin, created_at_ms
-        FROM session_recaps WHERE host_id = ? AND scope_kind = ? AND scope_id = ?${filter.sql}
+        FROM session_recaps WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND created_at_ms > ?${filter.sql}
         ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`)
-        .all(hostId, scope.kind, scope.id, ...filter.params, limit);
+        .all(hostId, scope.kind, scope.id, now - retentionDays * DAY_MS, ...filter.params, limit);
       db.exec("COMMIT");
       return rows.map((row) => {
         const entry = toEntry(row);
@@ -249,33 +324,33 @@ export class RecapStore {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
-  search(query: string, limit: number, scope: { kind: "project" | "workspace"; id?: string } | undefined, retentionDays: number, now: number) {
+  search(hostId: string, query: string, limit: number, scope: { kind: "project" | "workspace"; id?: string } | undefined, retentionDays: number, now: number) {
     const handle = this.access();
     if (!handle) return { generation: null, total: 0, truncated: false, recaps: [] as RecapEntry[] };
     const { db, generation } = handle;
-    db.exec("BEGIN IMMEDIATE");
+    db.exec("BEGIN");
     try {
-      this.sweep(db, retentionDays, now);
       const filter = recapFtsFilter(query);
       const scopeSql = scope ? ` AND scope_kind = ?${scope.id === undefined ? "" : " AND scope_id = ?"}` : "";
       const scopeParams = scope ? (scope.id === undefined ? [scope.kind] : [scope.kind, scope.id]) : [];
-      const params = [...scopeParams, ...filter.params];
-      const total = Number(db.prepare(`SELECT count(*) AS n FROM session_recaps WHERE 1${scopeSql}${filter.sql}`).get(...params)?.n);
+      const where = `host_id = ? AND created_at_ms > ?${scopeSql}${filter.sql}`;
+      const params = [hostId, now - retentionDays * DAY_MS, ...scopeParams, ...filter.params];
+      const total = Number(db.prepare(`SELECT count(*) AS n FROM session_recaps WHERE ${where}`).get(...params)?.n);
       const rows = db.prepare(`SELECT id, scope_kind, scope_id, agent_id, title, summary, files, origin, created_at_ms
-        FROM session_recaps WHERE 1${scopeSql}${filter.sql} ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`).all(...params, limit);
+        FROM session_recaps WHERE ${where} ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`).all(...params, limit);
       db.exec("COMMIT");
       const recaps = rows.map(toEntry);
       return { generation, total, truncated: total > recaps.length, recaps };
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
-  delete(generation: string, id: string): { status: "deleted" | "not_found" | "conflict" } {
+  delete(hostId: string, generation: string, id: string): { status: "deleted" | "not_found" | "conflict" } {
     const handle = this.access();
     if (!handle || handle.generation !== generation) return { status: "conflict" };
     const { db } = handle;
     db.exec("BEGIN IMMEDIATE");
     try {
-      const result = db.prepare("DELETE FROM session_recaps WHERE id = ?").run(id);
+      const result = db.prepare("DELETE FROM session_recaps WHERE host_id = ? AND id = ?").run(hostId, id);
       db.exec("COMMIT");
       return { status: result.changes ? "deleted" : "not_found" };
     } catch (error) { db.exec("ROLLBACK"); throw error; }
@@ -295,6 +370,7 @@ export function registerRecaps(
     readSettings: () => readRecapSettings(configPath),
     extractFiles,
     redact: redactRecapText,
+    isSafe: safeRecapText,
     helperDirectory: recapHelperDirectory(configPath),
     deleteHelper,
   });
@@ -332,6 +408,8 @@ export function registerRecaps(
       thinkingOptionId: changes.thinkingOptionId ?? current.thinkingOptionId,
     };
     writeRuntimeConfig(configPath, { ...config, recaps: updated });
+    const modelKeys = ["customModel", "provider", "model", "disableThinking", "thinkingOptionId"] as const;
+    if (!updated.enabled || modelKeys.some((key) => updated[key] !== current[key])) summarizer.cancelAll();
     emit(updated);
     return updated;
   });
@@ -353,7 +431,7 @@ export function registerRecaps(
     if (!readRecapSettings(configPath).enabled) return { status: "disabled" as const };
     let current: Awaited<ReturnType<typeof session>>;
     try { current = await session(paseo, agentId); } catch { return { status: "unavailable" as const }; }
-    if (isChildSession(current.agent) || current.agent.background || current.agent.internal) return { status: "ineligible" as const };
+    if (!eligible(current.agent)) return { status: "ineligible" as const };
     const page = await current.handle.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 });
     if (page.error) return { status: "unavailable" as const };
     const entries = page.entries.filter((entry) => !isSyntheticEntry(entry));
@@ -373,33 +451,49 @@ export function registerRecaps(
       title,
       summary,
       files,
-      scopeKind: scopeOf(current.context).kind,
-      dbConnected: Boolean(access()),
+      scope: scopeOf(current.context),
+      generation: access()?.generation ?? null,
+      requestId: randomUUID(),
     };
   });
 
   server.handle(recapSave, async (input, { paseo }) => {
-    const settings = readRecapSettings(configPath);
-    if (!settings.enabled) return { status: "disabled" as const };
+    if (!readRecapSettings(configPath).enabled) return { status: "disabled" as const };
     if (!access()) return { status: "unavailable" as const };
     let current: Awaited<ReturnType<typeof session>>;
     try { current = await session(paseo, input.agentId); } catch { return { status: "unavailable" as const }; }
-    if (isChildSession(current.agent) || current.agent.background || current.agent.internal) return { status: "ineligible" as const };
+    if (!eligible(current.agent)) return { status: "ineligible" as const };
     const title = input.title.trim();
     const summary = input.summary.trim();
     if (!safeRecapText(title) || !safeRecapText(summary)) return { status: "invalid" as const };
+    const blocked = input.archive ? await archiveBlocker(paseo, current.agent) : undefined;
+    if (blocked) return { status: blocked };
+    if (input.archive) {
+      try { current = await session(paseo, input.agentId); } catch { return { status: "unavailable" as const }; }
+      if (!eligible(current.agent)) return { status: "ineligible" as const };
+      if (isBusy(current.agent)) return { status: "busy" as const };
+    }
+    // Nothing below may await until the row is committed, so these checks still hold when it is written.
+    const settings = readRecapSettings(configPath);
+    if (!settings.enabled) return { status: "disabled" as const };
     const files = cleanFiles(input.files, current.context.cwd);
     const scope = scopeOf(current.context);
-    const origin = input.origin ?? "manual";
+    if (scope.kind !== input.scope.kind || scope.id !== input.scope.id) return { status: "conflict" as const };
+    const { origin } = input;
     const saved = store.save({
+      generation: input.generation, requestId: input.requestId,
       hostId: current.context.serverId, scope, agentId: input.agentId,
       title, summary, files, origin,
       retentionDays: settings.retentionDays, now: now(),
     });
-    if (saved.status !== "saved") return { status: "unavailable" as const };
+    if (saved.status !== "saved") return { status: saved.status };
     await postSavedNotice(paseo, input.agentId, saved.id, { title, summary, scope: scope.kind, origin });
     if (!input.archive) return { status: "saved" as const, id: saved.id };
     try {
+      const latest = await current.handle.refresh();
+      if (!latest || !eligible(latest.agent) || await archiveBlocker(paseo, latest.agent)) return { status: "saved_archive_failed" as const, id: saved.id };
+      const afterChildren = await current.handle.refresh();
+      if (!afterChildren || !eligible(afterChildren.agent) || isBusy(afterChildren.agent)) return { status: "saved_archive_failed" as const, id: saved.id };
       await current.handle.archive();
       return { status: "saved_and_archived" as const, id: saved.id };
     } catch {
@@ -407,12 +501,15 @@ export function registerRecaps(
     }
   });
 
-  server.handle(recapSearch, ({ query, limit = 50, scope }) => {
-    const settings = readRecapSettings(configPath);
-    return store.search(query, limit, scope, settings.retentionDays, now());
+  server.handle(recapSearch, async ({ query, limit = 50, scope }, { paseo }) => {
+    const { self } = await paseo.hosts.list();
+    return store.search(self.serverId, query, limit, scope, readRecapSettings(configPath).retentionDays, now());
   });
 
-  server.handle(recapDelete, ({ generation, id }) => store.delete(generation, id));
+  server.handle(recapDelete, async ({ generation, id }, { paseo }) => {
+    const { self } = await paseo.hosts.list();
+    return store.delete(self.serverId, generation, id);
+  });
 
   const lookup = defineAgentTool({
     name: "memory_recap_lookup",
@@ -420,13 +517,14 @@ export function registerRecaps(
     input: recapLookupInput,
     async execute(input, { agent, paseo, signal }) {
       const empty = { structuredContent: { collection: "recaps", recaps: [] } };
-      const settings = readRecapSettings(configPath);
-      if (signal.aborted || !settings.enabled || !autoEligible(agent.provider, agent) || !access()) return empty;
+      const generation = access()?.generation;
+      if (signal.aborted || !readRecapSettings(configPath).enabled || !autoEligible(agent.provider, agent) || !generation) return empty;
       const { context, agent: current } = await session(paseo, agent.id);
-      if (signal.aborted || !autoEligible(agent.provider, current)) return empty;
+      const settings = readRecapSettings(configPath);
+      if (signal.aborted || !settings.enabled || !autoEligible(agent.provider, current)) return empty;
       const query = (input.query ?? "").trim();
       if (query && !safeRecapText(query)) return empty;
-      const recaps = store.lookup(context.serverId, scopeOf(context), query, input.limit ?? 5, settings.retentionDays, now());
+      const recaps = store.lookup(generation, context.serverId, scopeOf(context), query, input.limit ?? 5, settings.retentionDays, now());
       return { structuredContent: { collection: "recaps", recaps } };
     },
   });
@@ -437,39 +535,33 @@ export function registerRecaps(
     input: recapSaveToolInput,
     async execute(input, { agent, paseo, signal }) {
       const skipped = (reason: string) => ({ structuredContent: { status: "skipped" as const, reason } });
-      const settings = readRecapSettings(configPath);
       if (signal.aborted) return skipped("canceled");
-      if (!settings.enabled) return skipped("recaps_disabled");
-      if (!access()) return skipped("database_unavailable");
+      if (!readRecapSettings(configPath).enabled) return skipped("recaps_disabled");
+      const generation = access()?.generation;
+      if (!generation) return skipped("database_unavailable");
       if (!autoEligible(agent.provider, agent)) return skipped("ineligible_session");
-      const { context, handle, agent: current } = await session(paseo, agent.id);
-      if (signal.aborted || !autoEligible(agent.provider, current)) return skipped("ineligible_session");
-      const turnId = handle.current()?.activeTurn?.turnId;
-      if (!turnId) return skipped("unverified_turn");
-      let page = await handle.timeline.refetch({ projection: "canonical", direction: "tail", limit: 48 });
-      if (page.entries.length === 48 && !page.entries.some((entry) => entry.item.type === "user_message" && entry.turnId === turnId)) {
-        page = await handle.timeline.refetch({ projection: "canonical", direction: "tail", limit: 1, wholeTurns: true });
-      }
-      if (page.error || page.gap || page.reset || page.staleCursor) return skipped("unverified_turn");
-      const turnEntries = page.entries.filter((entry) => entry.turnId === turnId);
-      if (turnEntries.some(isSyntheticEntry)) return skipped("unverified_turn");
-      const lastUser = page.entries.filter((entry) => entry.item.type === "user_message").at(-1);
-      if (!lastUser || lastUser.turnId !== turnId || !isUserMessage(lastUser)) return skipped("unverified_turn");
+      const active = await currentInteraction(paseo, agent.id, agent.provider);
+      if (signal.aborted) return skipped("canceled");
+      if (!active) return skipped("unverified_turn");
+      if (!recapRequested(active.turn)) return skipped("no_explicit_request");
+      const settings = readRecapSettings(configPath);
+      if (!settings.enabled) return skipped("recaps_disabled");
+      const { context } = active;
       const title = input.title.trim();
       const summary = input.summary.trim();
       if (!safeRecapText(title) || !safeRecapText(summary)) return skipped("filtered_content");
       const files = cleanFiles(input.files, context.cwd);
       const scope = scopeOf(context);
       const result = store.save({
-        hostId: context.serverId, scope, agentId: agent.id, turnId,
+        generation, hostId: context.serverId, scope, agentId: agent.id, turnId: active.user.turnId,
         title, summary, files, origin: "agent",
         retentionDays: settings.retentionDays, now: now(),
       });
-      if (result.status !== "saved") return skipped("database_unavailable");
+      if (result.status !== "saved") return skipped(result.status === "conflict" ? "database_changed" : "database_unavailable");
       await postSavedNotice(paseo, agent.id, result.id, { title, summary, scope: scope.kind, origin: "agent" });
       return { structuredContent: { status: "saved" as const, id: result.id, scope: scope.kind } };
     },
   });
 
-  return { lookup, save, readSettings: () => readRecapSettings(configPath) };
+  return { lookup, save, readSettings: () => readRecapSettings(configPath), dispose: () => summarizer.dispose() };
 }

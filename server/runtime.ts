@@ -10,7 +10,7 @@ const absolutePath = z.string().refine(isAbsolute, "An absolute path is required
 const configSchema = z.object({
   databasePath: absolutePath.optional(), weeklyProjectRoot: absolutePath.optional(),
   autoMemory: autoSettingsSchema.optional(), styleRules: styleRulesSchema.optional(),
-  recaps: recapSettingsSchema.optional(),
+  recaps: recapSettingsSchema.partial().optional().catch(undefined),
 }).strict();
 type RuntimeConfig = z.infer<typeof configSchema>;
 

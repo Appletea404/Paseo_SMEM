@@ -7,7 +7,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { hasParent, preferences } from "../shared/agents.ts";
 import {
-  recapDraft, recapSave, recapSettingsChanged, recapSummarize, type RecapSettings,
+  recapDraft, recapSave, recapSettingsChanged, recapSummarize,
+  type RecapScope, type RecapSettings, type RecapSummarizeState,
 } from "../shared/recaps.ts";
 import { ActionButton, Badge, Banner, Field, font, Row } from "./controls.tsx";
 
@@ -28,6 +29,9 @@ const ko = {
   saveOnly: "요약만 저장",
   generateAi: "AI 요약 생성",
   generatingAi: "CLI로 요약 생성 중…",
+  aiProjectOnly: "AI 요약 생성은 프로젝트에 속한 대화에서만 사용할 수 있습니다.",
+  aiLost: "진행 중이던 AI 요약을 찾을 수 없습니다. 다시 생성해 주세요.",
+  aiCleanupFailed: (detail: string) => `임시 작업 정리를 마치지 못했습니다: ${detail}`,
   aiDone: (provider: string, model: string) => `${provider}/${model}로 요약을 생성했습니다. 내용을 확인한 뒤 저장해 주세요.`,
   saving: "저장 중…",
   close: "닫기",
@@ -41,6 +45,9 @@ const ko = {
     ineligible: "자식 대화나 백그라운드 대화는 작업 요약 대상이 아닙니다.",
     unavailable: "대화 정보나 DB를 불러오지 못했습니다.",
     invalid: "비밀정보, 토큰, 이메일, IP 또는 절대경로 없이 입력해 주세요.",
+    conflict: "저장 대상이 변경되어 다시 확인했습니다. 저장 범위와 내용을 확인한 뒤 다시 저장해 주세요.",
+    busy: "이 대화가 아직 실행 중이라 보관하지 않았습니다. 끝난 뒤 다시 시도하거나 ‘요약만 저장’을 선택해 주세요.",
+    has_children: "연결된 자식 대화가 있어 보관하지 않았습니다. ‘요약만 저장’을 선택해 주세요.",
     failed: "작업을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.",
   },
 };
@@ -62,6 +69,9 @@ const en: typeof ko = {
   saveOnly: "Save only",
   generateAi: "Generate with AI",
   generatingAi: "Summarizing via CLI…",
+  aiProjectOnly: "AI recaps are available only for conversations that belong to a project.",
+  aiLost: "The running AI recap could not be found. Generate it again.",
+  aiCleanupFailed: (detail) => `Temporary work was not fully cleaned up: ${detail}`,
   aiDone: (provider, model) => `Generated via ${provider}/${model}. Review and save below.`,
   saving: "Saving…",
   close: "Close",
@@ -75,6 +85,9 @@ const en: typeof ko = {
     ineligible: "Child or background conversations are excluded from session recaps.",
     unavailable: "Could not load conversation details or the database.",
     invalid: "Omit secrets, tokens, emails, IP addresses, and absolute paths.",
+    conflict: "The save target changed and was refreshed. Check the scope and text, then save again.",
+    busy: "This conversation is still running, so it was not archived. Try again when it finishes, or choose Save only.",
+    has_children: "This conversation has child conversations, so it was not archived. Choose Save only.",
     failed: "Could not complete the request. Please try again.",
   },
 };
@@ -97,6 +110,7 @@ export function RecapPill({ agentId, workspaceId, openPopover }: PluginComposerP
 }
 
 type PopoverProps = PluginComposerPillPopoverProps & { agentId: string; english: boolean };
+type SaveTarget = { generation: string | null; scope: RecapScope; requestId: string };
 
 function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) {
   const loadDraft = useRpc(recapDraft);
@@ -110,20 +124,27 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
   const [summary, setSummary] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [origin, setOrigin] = useState<"manual" | "agent">("manual");
-  const [scopeKind, setScopeKind] = useState<"project" | "workspace">("project");
-  const [dbConnected, setDbConnected] = useState(true);
+  const [target, setTarget] = useState<SaveTarget>();
   const [busy, setBusy] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [notice, setNotice] = useState<{ tone: "success" | "warning" | "danger"; text: string }>();
   const [done, setDone] = useState(false);
   const mounted = useRef(true);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const jobId = useRef<string | undefined>(undefined);
+
+  const cancelJob = useCallback((id: string) => {
+    void runSummarize({ agentId, action: "cancel", jobId: id }).catch(() => {});
+  }, [agentId, runSummarize]);
+  const cancelRef = useRef(cancelJob);
+  cancelRef.current = cancelJob;
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       if (pollTimer.current) clearTimeout(pollTimer.current);
+      if (jobId.current) cancelRef.current(jobId.current);
     };
   }, []);
 
@@ -141,8 +162,7 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
       setSummary(result.summary);
       setFiles(result.files);
       setOrigin("manual");
-      setScopeKind(result.scopeKind);
-      setDbConnected(result.dbConnected);
+      setTarget({ generation: result.generation, scope: result.scope, requestId: result.requestId });
     } catch {
       if (mounted.current) setLoadError(t.errors.failed);
     } finally {
@@ -152,54 +172,33 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
 
   useEffect(() => { void fetchDraft(); }, [fetchDraft]);
 
-  const pollSummary = useCallback(async () => {
+  async function followSummary(request: Promise<RecapSummarizeState>) {
     try {
-      const state = await runSummarize({ agentId, action: "status" });
-      if (!mounted.current) return;
-      if (state.state === "running") {
-        pollTimer.current = setTimeout(() => { void pollSummary(); }, 900);
+      const state = await request;
+      if (!mounted.current) {
+        // The popover closed before the start response arrived.
+        if (state.state === "running") cancelJob(state.jobId);
         return;
       }
+      if (state.state === "running") {
+        const id = state.jobId;
+        jobId.current = id;
+        pollTimer.current = setTimeout(() => { void followSummary(runSummarize({ agentId, action: "status", jobId: id })); }, 900);
+        return;
+      }
+      jobId.current = undefined;
       setSummarizing(false);
       if (state.state === "done") {
         setTitle(state.title);
         setSummary(state.summary);
         if (state.files.length) setFiles(state.files);
         setOrigin("agent");
-        setNotice({ tone: "success", text: t.aiDone(state.provider, state.model) });
-      } else if (state.state === "error") {
-        setNotice({ tone: "danger", text: state.error });
-      }
-    } catch {
-      if (mounted.current) {
-        setSummarizing(false);
-        setNotice({ tone: "danger", text: t.errors.failed });
-      }
-    }
-  }, [agentId, runSummarize, t]);
-
-  async function handleGenerateAi() {
-    if (busy || summarizing) return;
-    if (pollTimer.current) clearTimeout(pollTimer.current);
-    setSummarizing(true);
-    setNotice(undefined);
-    try {
-      const state = await runSummarize({ agentId, action: "start", language: english ? "en" : "ko" });
-      if (!mounted.current) return;
-      if (state.state === "running") {
-        pollTimer.current = setTimeout(() => { void pollSummary(); }, 900);
-      } else if (state.state === "done") {
-        setSummarizing(false);
-        setTitle(state.title);
-        setSummary(state.summary);
-        if (state.files.length) setFiles(state.files);
-        setOrigin("agent");
-        setNotice({ tone: "success", text: t.aiDone(state.provider, state.model) });
-      } else if (state.state === "error") {
-        setSummarizing(false);
-        setNotice({ tone: "danger", text: state.error });
+        const done = t.aiDone(state.provider, state.model);
+        setNotice(state.cleanupError
+          ? { tone: "warning", text: `${done} ${t.aiCleanupFailed(state.cleanupError)}` }
+          : { tone: "success", text: done });
       } else {
-        setSummarizing(false);
+        setNotice({ tone: "danger", text: state.state === "error" ? state.error : t.aiLost });
       }
     } catch {
       if (mounted.current) {
@@ -209,12 +208,31 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
     }
   }
 
+  function handleGenerateAi() {
+    if (busy || summarizing) return;
+    if (pollTimer.current) clearTimeout(pollTimer.current);
+    setSummarizing(true);
+    setNotice(undefined);
+    void followSummary(runSummarize({ agentId, action: "start", language: english ? "en" : "ko" }));
+  }
+
+  // Refresh only where the recap is saved. The user's edited title and summary stay as they are.
+  async function refreshTarget() {
+    const result = await loadDraft({ agentId });
+    if (!mounted.current) return;
+    if (result.status === "ready") setTarget({ generation: result.generation, scope: result.scope, requestId: result.requestId });
+    setNotice({ tone: "warning", text: result.status === "ready" ? t.errors.conflict : t.errors[result.status] });
+  }
+
   async function handleSave(archive: boolean) {
-    if (busy || summarizing || !title.trim() || !summary.trim()) return;
+    if (busy || summarizing || !target?.generation || !title.trim() || !summary.trim()) return;
     setBusy(true);
     setNotice(undefined);
     try {
-      const result = await submitSave({ agentId, title: title.trim(), summary: summary.trim(), files, origin, archive });
+      const result = await submitSave({
+        agentId, generation: target.generation, scope: target.scope, requestId: target.requestId,
+        title: title.trim(), summary: summary.trim(), files, origin, archive,
+      });
       if (!mounted.current) return;
       if (result.status === "saved") {
         setNotice({ tone: "success", text: t.saved });
@@ -225,6 +243,8 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
       } else if (result.status === "saved_archive_failed") {
         setNotice({ tone: "warning", text: t.savedArchiveFailed });
         setDone(true);
+      } else if (result.status === "conflict") {
+        await refreshTarget();
       } else {
         setNotice({ tone: "warning", text: t.errors[result.status] });
       }
@@ -238,13 +258,14 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
   const titleLen = title.trim().length;
   const summaryLen = summary.trim().length;
   const locked = busy || summarizing || done;
-  const canSave = !locked && dbConnected && titleLen > 0 && titleLen <= 120 && summaryLen > 0 && summaryLen <= 1200;
+  const projectOnly = target?.scope.kind === "workspace";
+  const canSave = !locked && Boolean(target?.generation) && titleLen > 0 && titleLen <= 120 && summaryLen > 0 && summaryLen <= 1200;
 
   return <View style={{ padding: 14, gap: 10, width: layout.compact ? "100%" : 420, maxWidth: "100%", flexShrink: 1 }}>
     <View style={{ gap: 4 }}>
       <Row>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: font(theme, "lg"), fontWeight: "600" }}>{t.heading}</Text>
-        {!loading && !loadError && <Badge theme={theme} label={scopeKind === "project" ? t.scopeProject : t.scopeWorkspace} />}
+        {!loading && !loadError && <Badge theme={theme} label={projectOnly ? t.scopeWorkspace : t.scopeProject} />}
       </Row>
       <Text style={{ color: colors.foregroundMuted, fontSize: font(theme, "sm"), lineHeight: font(theme, "sm") + 5 }}>{t.subtitle}</Text>
     </View>
@@ -253,7 +274,7 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
         <Banner theme={theme} tone="warning" text={loadError} />
         <Row><ActionButton theme={theme} label={t.retry} onPress={() => void fetchDraft()} /></Row>
       </View> : <ScrollView style={{ maxHeight: 280 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10 }}>
-        {!dbConnected && <Banner theme={theme} tone="warning" text={t.noDb} />}
+        {!target?.generation && <Banner theme={theme} tone="warning" text={t.noDb} />}
         <View style={{ gap: 4 }}>
           <Text style={{ color: colors.foregroundMuted, fontSize: font(theme, "sm"), fontWeight: "600" }}>{t.titleLabel}</Text>
           <Field theme={theme} value={title} onChangeText={setTitle} editable={!locked}
@@ -270,12 +291,13 @@ function RecapPopover({ agentId, english, theme, layout, close }: PopoverProps) 
           <Text style={{ color: colors.foregroundMuted, fontSize: font(theme, "sm"), fontWeight: "600" }}>{t.filesLabel}</Text>
           <Row>{files.map((file) => <Badge key={file} theme={theme} singleLine label={file} />)}</Row>
         </View>}
+        {projectOnly && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t.aiProjectOnly}</Text>}
         {notice && <Banner theme={theme} tone={notice.tone} text={notice.text} />}
       </ScrollView>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
       {!loading && !loadError && !done && <>
         <ActionButton theme={theme} variant="secondary" size="sm"
-          label={summarizing ? t.generatingAi : t.generateAi} disabled={busy || summarizing} onPress={() => void handleGenerateAi()} />
+          label={summarizing ? t.generatingAi : t.generateAi} disabled={busy || summarizing || projectOnly} onPress={handleGenerateAi} />
         <ActionButton theme={theme} variant="secondary" size="sm" label={busy ? t.saving : t.saveOnly} disabled={!canSave} onPress={() => void handleSave(false)} />
         <ActionButton theme={theme} variant="primary" size="sm" label={busy ? t.saving : t.saveAndArchive} disabled={!canSave} onPress={() => void handleSave(true)} />
       </>}

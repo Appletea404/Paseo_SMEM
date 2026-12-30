@@ -6,7 +6,7 @@ import { RecapPill } from "./client/recap-pill.tsx";
 import { MemorySettingsScreen } from "./client/settings.tsx";
 import { MemorySuggestionCard } from "./client/suggestion.tsx";
 import { autoMemorySaved, autoMemorySavedV1, memorySuggestionItem } from "./shared/contracts.ts";
-import { recapSavedItem, recapSettings } from "./shared/recaps.ts";
+import { RECAP_REQUEST_PREFIX, recapSavedItem, recapSettings } from "./shared/recaps.ts";
 
 const savedLabel = "장기기억에 저장했습니다.";
 const savedScope = { host: "이 호스트의 모든 프로젝트", project: "이 프로젝트만", workspace: "이 워크스페이스만" };
@@ -38,11 +38,11 @@ export default function contribute(client: PluginClientContext) {
       const prompt = focus
         ? `이 대화의 작업 맥락을 '${focus}' 중심으로 간결하게 정리해 memory_recap_save 도구로 저장해 주세요. 비밀정보·토큰·이메일·절대경로는 제외해 주세요.`
         : "이 대화의 작업 맥락(목표, 핵심 결정사항, 변경 요약, 남은 할 일)을 간결하게 정리해 memory_recap_save 도구로 저장해 주세요. 비밀정보·토큰·이메일·절대경로는 제외해 주세요.";
-      const ref = paseo.agents.ref(agent.id);
+      const messageId = `${RECAP_REQUEST_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       try {
-        await ref.send(prompt, { activeTurnBehavior: "queue" });
+        await paseo.agents.ref(agent.id).send(prompt, { activeTurnBehavior: "queue", messageId });
       } catch {
-        await ref.send(prompt);
+        throw new Error("요약 요청을 보내지 못했습니다. 이미 전송됐을 수 있으니 대화를 확인한 뒤 다시 시도해 주세요.");
       }
     },
   });

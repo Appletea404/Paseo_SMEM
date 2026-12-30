@@ -8,6 +8,7 @@ import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
 import { autoLookupInput, autoMemorySaved, defaultStyleRules, memoryEdit, memorySearch, memorySuggestion, memorySuggestionItem, memorySuggestionResolve, styleSettings, type StyleRules } from "../shared/contracts.ts";
+import { RECAP_REQUEST_PREFIX } from "../shared/recaps.ts";
 
 const scratch = tmpdir();
 const preference = "Include the exact failing test name in failure reports.";
@@ -1425,4 +1426,45 @@ test("agent open system prompt guides refined preference cards only when memory_
   const withoutTool = (await openWith({ disabledTools: ["memory_auto_learn"] })).appendSystemPrompt.join("\n");
   assert.doesNotMatch(withoutTool, /memory_auto_learn/);
   assert.match(withoutTool, /Explicit general preferences require confirmation on a chat card/);
+});
+
+test("requests sent by /recap are never learned or suggested, while the same text typed by the user still repeats", async (t) => {
+  const f = await fixture(t);
+  const text = "이 대화의 작업 맥락을 간결하게 정리해 주세요";
+  async function repeat(prefix: string) {
+    for (let i = 0; i < 3; i++) {
+      const turnId = `${prefix}turn-${i}`;
+      f.page.entries = [f.entry({ type: "user_message", text, clientMessageId: `${prefix}${i}` }, 1, turnId)];
+      Object.assign(f.agent, { activeTurn: { turnId } });
+      if (prefix) assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text, suggest: true }), { status: "skipped", reason: "recap_request" });
+      Object.assign(f.agent, { activeTurn: null });
+      await f.hooks["agent.turn.after"]!({ agent: f.agent, turnId, outcome: { kind: "completed" } }, f.environment);
+    }
+  }
+  await repeat(RECAP_REQUEST_PREFIX);
+  assert.equal(f.notices.length, 0);
+  assert.equal(f.list("auto").total, 0);
+  await repeat("");
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.card().suggestion.text, text);
+});
+
+test("an earlier /recap turn is not evidence that a preference was requested before", async (t) => {
+  const f = await fixture(t);
+  f.agent.activeTurn = { turnId: "turn-now" };
+  const turns = (clientMessageId: string, earlier: string, now: string) => {
+    f.page.entries = [
+      f.entry({ type: "user_message", text: earlier, clientMessageId }, 1, "turn-earlier"),
+      f.entry({ type: "user_message", text: now, clientMessageId: "c-now" }, 2, "turn-now"),
+    ];
+  };
+  const suggestion = { kind: "preference", text: "코드 리뷰는 요약부터 작성함", suggest: true };
+  const refused = { status: "skipped", reason: "no_earlier_request" };
+  turns(`${RECAP_REQUEST_PREFIX}1-abc`, "코드 리뷰는 요약부터 해줘", "이번에도 요약부터 알려줘");
+  assert.deepEqual(await f.call("memory_auto_learn", suggestion), refused);
+  turns(`${RECAP_REQUEST_PREFIX}1-abc`, `I prefer ${preference}`, `My preference is ${preference}`);
+  assert.deepEqual(await f.call("memory_auto_learn", { kind: "preference", text: preference }), refused);
+  assert.equal(f.notices.length, 0);
+  turns("c-earlier", "코드 리뷰는 요약부터 해줘", "이번에도 요약부터 알려줘");
+  assert.equal((await f.call("memory_auto_learn", suggestion) as { status: string }).status, "suggested");
 });

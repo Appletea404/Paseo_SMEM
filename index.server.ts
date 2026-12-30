@@ -252,5 +252,9 @@ export function contributeMemory(server: PluginServerContext, configPath: string
   });
   server.handle(memorySuggestion, ({ suggestionId }) => memorySuggestion.output.parse(memory.getSuggestion(suggestionId, now())));
   server.handle(memorySuggestionResolve, (input) => memory.resolveSuggestion(input, safeText, repeatHash, normalized, now()));
-  return () => memory.close();
+  return () => {
+    const stopped = recaps.dispose();
+    memory.close();
+    return stopped;
+  };
 }

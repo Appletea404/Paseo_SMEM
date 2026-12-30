@@ -7,6 +7,7 @@ import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
 import { endingLiteral, matchedTrigger, styleKey, styleRepeatKey } from "./style.ts";
 import { hasParent } from "../shared/agents.ts";
+import { RECAP_REQUEST_PREFIX } from "../shared/recaps.ts";
 
 type Paseo = Parameters<typeof session>[0];
 type Handle = Awaited<ReturnType<typeof session>>["handle"];
@@ -46,13 +47,17 @@ function isUser(entry: Entry): entry is UserEntry {
   return userMessage(entry) && Boolean(entry.item.clientMessageId);
 }
 
+function isRecapRequest(entry: UserEntry) {
+  return entry.item.clientMessageId.startsWith(RECAP_REQUEST_PREFIX);
+}
+
 function isSynthetic({ item }: Entry) {
   return item.type === "tool_call" && (Boolean(item.agentMessage) ||
     /^(?:heartbeat|change_request_update|agent_message)$/.test(item.name) ||
     /^paseo-(?:system|agent-message|change-request):/.test(item.callId));
 }
 
-async function currentInteraction(paseo: Paseo, agentId: string, provider: string, completedTurnId?: string) {
+export async function currentInteraction(paseo: Paseo, agentId: string, provider: string, completedTurnId?: string) {
   const { context, handle, agent } = await session(paseo, agentId);
   if (!autoEligible(provider, agent)) return;
   const activeTurnId = handle.current()?.activeTurn?.turnId;
@@ -243,6 +248,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     if (signal.aborted) return skipped("canceled");
     // Some initial prompts have no client message ID. They can read memories, but cannot supply learning evidence.
     if (!active || !isUser(active.user)) return skipped("unverified_turn");
+    if (isRecapRequest(active.user)) return skipped("recap_request");
     if (!config.autoMemory?.learn) return skipped("learning_disabled");
     const rules = config.styleRules ?? defaultStyleRules;
     const { context, local, snapshot, page, user, turn } = active;
@@ -266,7 +272,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (input.kind !== "preference" || rules.repeatMode === "off") return skipped("suggestion_not_applicable");
       const candidateText = input.text.trim();
       if (!suggestible(candidateText) || styleKey(user.item.text)) return skipped("suggestion_filtered");
-      const hasEarlierUserTurn = page.entries.some((entry) => isUser(entry) && entry.provider === user.provider &&
+      const hasEarlierUserTurn = page.entries.some((entry) => isUser(entry) && !isRecapRequest(entry) && entry.provider === user.provider &&
         entry.seqEnd < user.seqStart && entry.turnId !== user.turnId && entry.item.clientMessageId !== user.item.clientMessageId &&
         !page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other)));
       if (!hasEarlierUserTurn) return skipped("no_earlier_request");
@@ -298,7 +304,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     if (candidate.repeated) {
       if (kind !== "preference" || rules.repeatMode === "off") return skipped("repeat_not_applicable");
       const earlier = page.entries.filter((entry) => {
-        if (!isUser(entry) || entry.provider !== user.provider || entry.seqEnd >= user.seqStart ||
+        if (!isUser(entry) || isRecapRequest(entry) || entry.provider !== user.provider || entry.seqEnd >= user.seqStart ||
           entry.turnId === user.turnId || entry.item.clientMessageId === user.item.clientMessageId ||
           entry.item.text === user.item.text || page.entries.some((other) => other.turnId === entry.turnId && isSynthetic(other))) return false;
         const prior = directive(entry.item.text, rules);

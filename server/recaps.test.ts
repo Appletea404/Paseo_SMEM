@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
+import type { z, ZodType } from "zod";
 import { contributeMemory } from "../index.server.ts";
 import {
-  defaultRecapSettings, recapDelete, recapDraft, recapSave, recapSavedItem,
-  recapSearch, recapSettings, type RecapSettings,
+  defaultRecapSettings, RECAP_REQUEST_PREFIX, recapDelete, recapDraft, recapSave, recapSavedItem,
+  recapSearch, recapSettings, recapSummarize, type RecapSettings,
 } from "../shared/recaps.ts";
+import { redactRecapText, safeRecapText } from "./recaps.ts";
 
 const day = 86_400_000;
 
@@ -33,7 +37,12 @@ function setup(t: TestContext) {
     id: "agent-recap", provider: "antigravity", workspaceId: "workspace-a", parentAgentId: null as string | null,
     cwd: projectRoot, title: "인증 모듈 개선", labels: {} as Record<string, string>,
     activeTurn: { turnId: "turn-1" } as { turnId: string } | null, background: false, internal: false,
+    status: "idle", nextTurnPending: false, waitingOn: undefined as number | undefined,
+    backgroundWork: undefined as { count: number } | undefined,
   };
+  const host = { id: "host-a" };
+  const children: object[] = [];
+  const childQueries: object[] = [];
   const workspace = { projectId: "project-a" as string | null, name: "repo" };
   const notices: Omit<Extract<AgentTimelineItem, { type: "plugin" }>, "pluginId">[] = [];
   let archivedCount = 0;
@@ -52,7 +61,7 @@ function setup(t: TestContext) {
     ],
   };
   const handle = {
-    id: agent.id, cwd: projectRoot, workspaceId: agent.workspaceId, address: { serverId: "host-a" },
+    id: agent.id, cwd: projectRoot, workspaceId: agent.workspaceId, address: { get serverId() { return host.id; } },
     current: () => agent,
     refresh: async () => ({ agent }),
     archive: async () => {
@@ -69,7 +78,11 @@ function setup(t: TestContext) {
     },
   };
   const paseo = {
-    agents: { ref: () => handle },
+    agents: {
+      ref: () => handle,
+      list: async (query: object) => { childQueries.push(query); return { entries: children, pageInfo: {} }; },
+    },
+    hosts: { list: async () => ({ self: { serverId: host.id, label: host.id }, hosts: [] }) },
     workspaces: { ref: () => ({ refresh: async () => workspace }) },
   };
   const environment = { paseo, agent, signal: new AbortController().signal };
@@ -80,9 +93,32 @@ function setup(t: TestContext) {
   };
   const open = (overrides: object = {}) => hooks["agent.open.before"]!({ request: { ...request, ...overrides } }, environment);
   const advanceDays = (days: number) => { clock += days * day; };
+  // Same path as a client request: input schema, handler, output schema.
+  async function call<I extends ZodType, O extends ZodType>(contract: PluginRpcContract<I, O>, input: z.input<I>): Promise<z.output<O>> {
+    return contract.output.parse(await handlers[contract.name]!(contract.input.parse(input), environment));
+  }
+  async function target() {
+    const draft = await call(recapDraft, { agentId: agent.id });
+    assert.ok(draft.status === "ready" && draft.generation);
+    return { agentId: agent.id, generation: draft.generation, scope: draft.scope, requestId: draft.requestId };
+  }
+  async function tool(name: string, input: object, signal = environment.signal) {
+    const { tools }: { tools: AgentToolDefinition[] } = await open();
+    const found = tools.find((candidate) => candidate.name === name)!;
+    const result = await found.execute(found.input.parse(input), { ...environment, signal } as unknown as Parameters<AgentToolDefinition["execute"]>[1]);
+    return result.structuredContent as { status: string; reason?: string; id?: string; recaps: { title: string; files: string[] }[] };
+  }
+  function setUser(text: string, turnId = "turn-1", clientMessageId = "c1") {
+    agent.activeTurn = { turnId };
+    page.entries = [entry({ type: "user_message", text, clientMessageId }, 1, turnId)];
+  }
+  function rows() {
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try { return db.prepare("SELECT id, host_id, title, summary, files FROM session_recaps ORDER BY rowid").all(); } finally { db.close(); }
+  }
   return {
     dir, configPath, databasePath, handlers, hooks, agent, workspace, page, handle, paseo, environment,
-    notices, entry, open, advanceDays,
+    notices, entry, open, advanceDays, call, target, tool, setUser, rows, host, children, childQueries,
     get archivedCount() { return archivedCount; },
     set failArchive(value: boolean) { failArchive = value; },
   };
@@ -90,12 +126,13 @@ function setup(t: TestContext) {
 
 test("session recaps are opt-in by default, isolated from standing memories, and never injected at startup", async (t) => {
   const f = setup(t);
-  assert.deepEqual(recapSettings.output.parse(f.handlers["memory.recap-settings"]!({})), defaultRecapSettings);
+  assert.deepEqual(await f.call(recapSettings, {}), defaultRecapSettings);
   const closed = await f.open();
   assert.deepEqual(closed.tools.map((tool: AgentToolDefinition) => tool.name), ["memory_propose", "memory_lookup"]);
   assert.deepEqual(closed.appendSystemPrompt, ["base"]);
-  assert.deepEqual(await f.handlers["memory.recap.draft"]!({ agentId: f.agent.id }, f.environment), { status: "disabled" });
-  assert.deepEqual(await f.handlers["memory.recap.save"]!({ agentId: f.agent.id, title: "제목", summary: "요약 내용입니다.", archive: false }, f.environment), { status: "disabled" });
+  assert.deepEqual(await f.call(recapDraft, { agentId: f.agent.id }), { status: "disabled" });
+  const unused = { agentId: f.agent.id, generation: "none", scope: { kind: "project" as const, id: "project-a" }, requestId: crypto.randomUUID() };
+  assert.deepEqual(await f.call(recapSave, { ...unused, title: "제목", summary: "요약 내용입니다." }), { status: "disabled" });
 
   const pushed: RecapSettings[] = [];
   const controller = new AbortController();
@@ -103,13 +140,13 @@ test("session recaps are opt-in by default, isolated from standing memories, and
   assert.deepEqual(pushed, [defaultRecapSettings]);
 
   const expectedUpdated: RecapSettings = { ...defaultRecapSettings, enabled: true, retentionDays: 30 };
-  assert.deepEqual(recapSettings.output.parse(f.handlers["memory.recap-settings"]!({ enabled: true, retentionDays: 30 })), expectedUpdated);
+  assert.deepEqual(await f.call(recapSettings, { enabled: true, retentionDays: 30 }), expectedUpdated);
   assert.deepEqual(pushed.at(-1), expectedUpdated);
   stop();
 
-  const saved = recapSave.output.parse(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: "인증 리팩터링", summary: "세션 만료 검증을 추가하고 회귀 테스트를 통과함", files: ["server/auth.ts"], archive: false,
-  }, f.environment));
+  const saved = await f.call(recapSave, {
+    ...await f.target(), title: "인증 리팩터링", summary: "세션 만료 검증을 추가하고 회귀 테스트를 통과함", files: ["server/auth.ts"],
+  });
   assert.equal(saved.status, "saved");
   assert.equal(f.handlers["memory.search"]!({ kind: "auto", query: "" }).total, 0);
   assert.equal(f.handlers["memory.search"]!({ kind: "approved", query: "" }).total, 0);
@@ -125,102 +162,464 @@ test("session recaps are opt-in by default, isolated from standing memories, and
   assert.doesNotMatch(noTools.appendSystemPrompt.join("\n"), /memory_recap_lookup|memory_recap_save/);
 });
 
+test("reading settings never writes them, and a partial change keeps every other field", async (t) => {
+  const f = setup(t);
+  const custom: RecapSettings = {
+    enabled: true, retentionDays: 90, customModel: true, provider: "claude", model: "haiku", disableThinking: false, thinkingOptionId: "low",
+  };
+  assert.deepEqual(await f.call(recapSettings, custom), custom);
+  const before = readFileSync(f.configPath, "utf8");
+  assert.deepEqual(await f.call(recapSettings, {}), custom);
+  assert.equal(readFileSync(f.configPath, "utf8"), before);
+  assert.deepEqual(await f.call(recapSettings, { provider: "codex" }), { ...custom, provider: "codex" });
+  assert.deepEqual(await f.call(recapSettings, { enabled: false }), { ...custom, provider: "codex", enabled: false });
+  await assert.rejects(f.call(recapSettings, { unknown: true } as object));
+});
+
+test("turning recaps off or changing the model stops a running AI recap, but other settings do not", async (t) => {
+  const f = setup(t);
+  Object.assign(f.paseo, { providers: { snapshot: () => new Promise(() => {}) } });
+  for (const change of [{ enabled: false }, { customModel: false }, { provider: "codex" }, { model: "other" }, { disableThinking: false }, { thinkingOptionId: "low" }]) {
+    await f.call(recapSettings, { ...defaultRecapSettings, enabled: true, customModel: true, provider: "claude", model: "haiku" });
+    const started = await f.call(recapSummarize, { action: "start", agentId: f.agent.id });
+    assert.ok(started.state === "running");
+    const status = () => f.call(recapSummarize, { action: "status", agentId: f.agent.id, jobId: started.jobId });
+    await f.call(recapSettings, { retentionDays: 90 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal((await status()).state, "running");
+    await f.call(recapSettings, change);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const stopped = await status();
+    assert.ok(stopped.state === "error", JSON.stringify(change));
+    assert.match(stopped.error, /settings changed/);
+  }
+});
+
 test("zero-LLM draft extraction redacts secrets and outside paths, and save supports archive and fallback reporting", async (t) => {
   const f = setup(t);
-  f.handlers["memory.recap-settings"]!({ enabled: true });
-  const draft = recapDraft.output.parse(await f.handlers["memory.recap.draft"]!({ agentId: f.agent.id }, f.environment));
-  assert.equal(draft.status, "ready");
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const draft = await f.call(recapDraft, { agentId: f.agent.id });
+  assert.ok(draft.status === "ready");
   assert.equal(draft.title, "인증 모듈 개선");
-  assert.equal(draft.scopeKind, "project");
-  assert.equal(draft.dbConnected, true);
+  assert.deepEqual(draft.scope, { kind: "project", id: "project-a" });
+  assert.ok(draft.generation);
   assert.deepEqual(draft.files, ["server/auth.ts"]);
   assert.doesNotMatch(draft.summary, /dev@example\.com|sk-1234567890abcdef/);
   assert.match(draft.summary, /\[redacted\]/);
+  const { title, summary, files } = draft;
 
-  const rejected = recapSave.output.parse(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: "잘못된 요약", summary: "API key sk-abcdef1234567890 를 포함함", archive: true,
-  }, f.environment));
+  const rejected = await f.call(recapSave, {
+    ...await f.target(), title: "잘못된 요약", summary: "API key sk-abcdef1234567890 를 포함함", archive: true,
+  });
   assert.equal(rejected.status, "invalid");
   assert.equal(f.archivedCount, 0);
 
   f.failArchive = true;
-  const archiveFailed = recapSave.output.parse(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: draft.title, summary: draft.summary, files: draft.files, archive: true,
-  }, f.environment));
-  assert.equal(archiveFailed.status, "saved_archive_failed");
+  assert.equal((await f.call(recapSave, { ...await f.target(), title, summary, files, archive: true })).status, "saved_archive_failed");
   assert.equal(f.archivedCount, 0);
 
   f.failArchive = false;
-  const savedArchived = recapSave.output.parse(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: draft.title, summary: draft.summary, files: draft.files, archive: true,
-  }, f.environment));
-  assert.equal(savedArchived.status, "saved_and_archived");
+  assert.equal((await f.call(recapSave, { ...await f.target(), title, summary, files, archive: true })).status, "saved_and_archived");
   assert.equal(f.archivedCount, 1);
   assert.equal(f.notices.at(-1)?.kind, recapSavedItem.kind);
   assert.equal(recapSavedItem.schema.parse(f.notices.at(-1)?.data).origin, "manual");
 });
 
+test("a conversation without a project keeps the no-model draft and manual save in its workspace", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.workspace.projectId = null;
+  const target = await f.target();
+  assert.deepEqual(target.scope, { kind: "workspace", id: "workspace-a" });
+  assert.equal((await f.call(recapSave, { ...target, title: "워크스페이스 작업", summary: "프로젝트 없이 저장함" })).status, "saved");
+  assert.equal((await f.call(recapSearch, { query: "", scope: { kind: "workspace" } })).total, 1);
+});
+
+test("redaction removes every sensitive value, its output always passes validation, and ordinary text is untouched", () => {
+  const blob = "Zm9vYmFy0".repeat(8);
+  const secrets: [string, RegExp][] = [
+    ["password=first1 그리고 password=second2", /first1|second2/],
+    ['{"api_key": "alpha beta 1", "token": "gamma2"}', /alpha|gamma2/],
+    ["Authorization: Bearer abcdefghijkl123 / token: Bearer mnopqrstuvwx456", /abcdefghijkl123|mnopqrstuvwx456/],
+    ["-----BEGIN RSA PRIVATE KEY-----\nshortbody\n-----END RSA PRIVATE KEY----- 끝 -----BEGIN PRIVATE KEY-----", /BEGIN|shortbody/],
+    ["비밀번호는 hunter2! 이고 비번: 가나다, 인증번호 482913", /hunter2|가나다|482913/],
+    ["개인 키 = abcd, API 키는 xyz98765, 주민등록번호 900101-1234567", /abcd|xyz98765|900101/],
+    ["900101-1234567, 010203-3456789", /1234567|3456789/],
+    ["sk-abcdef123456 ghp_abcdefgh1234 AKIAABCDEFGH1234", /sk-|ghp_|AKIA/],
+    ["a@example.com, b.c+d@sub.example.co.kr", /@/],
+    ["10.0.0.1 및 192.168.0.12", /10\.0|192\.168/],
+    [String.raw`C:\Users\Hong Gil Dong\My Work\notes.txt 와 D:/data/a.txt`, /Users|Gil|My Work|notes|data/],
+    [String.raw`\\server\shared folder\team docs\plan.docx 참고`, /server|shared|team|plan/],
+    ["/home/dev/app/a.ts, ~/secret/b.ts, /c/Users/dev/c.ts", /home|dev|secret|a\.ts/],
+    [`토큰값 ${blob} 끝 ${blob}`, /Zm9v/],
+    ["<paseo-system>내부</paseo-system> <paseo-message id=\"1\">", /paseo-/],
+    ["제어\u0000문자\u2028구분", /[\u0000\u2028]/],
+    ["-----BEGIN PRIVATE KEY-----\nMIIEshort\ntailbody\n\n다음 문단", /BEGIN|MIIE|tailbody/],
+    ["-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nMIIEhead\ntailbody", /Proc|MIIE|tailbody/],
+    ["-----BEGIN PRIVATE KEY-----\nfirstbody\n-----BEGIN PRIVATE KEY-----\nsecondbody\n-----END PRIVATE KEY-----", /firstbody|secondbody|END/],
+    ['password="alpha beta" 와 password="gamma delta', /alpha|beta|gamma|delta/],
+    ["password: 'alpha beta\n다음 줄", /alpha|beta/],
+    [String.raw`{\"password\":\"alpha beta\"} 및 token: "a \"beta\" c"`, /alpha|beta/],
+    ['비밀번호: "alpha beta" 입력', /alpha|beta/],
+    ['비밀번호: "alpha beta', /alpha|beta/],
+    ['비밀번호는 "alpha beta1"입니다', /alpha|beta1/],
+    ['비밀번호는 "alpha beta"입니다. API 키가 “gamma delta”로 바뀜', /alpha|beta|gamma|delta/],
+    ["/workspace/customer/project 와 경로:/data/private/file.txt", /workspace|customer|project|data|private|file/],
+    ["file:///workspace/customer/a.txt", /workspace|customer/],
+    [String.raw`C:\Work\Customer Secret.txt를 확인`, /Work|Customer|Secret/],
+    [String.raw`\\server\share\Customer Secret.txt 참고`, /server|share|Customer|Secret/],
+    ["/home/dev/Customer Secret.txt 참고", /home|Customer|Secret/],
+    ["ｐａｓｓｗｏｒｄ＝ｆｕｌｌｗｉｄｔｈ１", /fullwidth1|ｆｕｌｌ/],
+  ];
+  for (const [text, leaked] of secrets) {
+    // Repeat to catch stateful /g matching.
+    for (let i = 0; i < 2; i++) assert.equal(safeRecapText(text), false, text);
+    const clean = redactRecapText(text);
+    assert.doesNotMatch(clean, leaked, text);
+    if (clean) assert.equal(safeRecapText(clean), true, clean);
+    const mixed = redactRecapText(secrets.map(([value]) => value).join("\n") + text);
+    assert.equal(safeRecapText(mixed), true, mixed);
+  }
+  for (const text of ["인증 토큰 만료 검사를 추가함", "비밀번호 재설정 화면 개선", "API 키 관리 문서 정리", "token refresh 로직과 password 입력창 수정",
+    "server/auth.ts와 src/home/index.ts 수정", "https://example.com/docs 참고", "v1.2.3 릴리스, 테스트 94개 통과", "작업 - 완료 / 남은 일: 없음",
+    "/recap 명령과 server/auth.ts 확인", "요청/응답/검증 흐름", "src/app/[id]/edit/page.tsx 와 src/(group)/a/b.ts", "http://localhost:3000/api/v1 호출",
+    '비밀번호 "입력" 버튼 개선', "2026/12/30 완료", "./a/b/c.ts 및 ../x/y.ts"]) {
+    assert.equal(redactRecapText(text), text);
+    assert.equal(safeRecapText(text), true, text);
+  }
+});
+
+test("redaction time stays linear on repeated or unterminated input", () => {
+  const started = performance.now();
+  for (const text of ["-----BEGIN PRIVATE KEY-----\n".repeat(8000), `비번${" ".repeat(50_000)}가`, "/a".repeat(60_000), `C:\\${"a b ".repeat(30_000)}`,
+    'password="a'.repeat(20_000)]) assert.ok(safeRecapText(redactRecapText(text) || "빈 결과"));
+  // A quadratic pattern takes far longer than this on the same input.
+  assert.ok(performance.now() - started < 2_000);
+});
+
+test("saved file lists drop paths outside the project", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  await f.call(recapSave, {
+    ...await f.target(), title: "파일 목록", summary: "경로를 검사함",
+    files: ["../secret.txt", "a/../../b", "..\\x", "..", ".", "/etc/passwd", "C:\\Users\\dev\\a.txt", "C:b.txt", "password=abc.txt",
+      join(f.dir, "outside.ts"), join(f.dir, "repo", "server", "in.ts"), "./src\\ok.ts", "a/../src/ok.ts", "docs/..notes.md"],
+  });
+  assert.deepEqual(JSON.parse(String(f.rows()[0]?.files)), ["server/in.ts", "src/ok.ts", "docs/..notes.md"]);
+});
+
 test("agent recap tools save idempotently per turn, isolate by project or workspace, support short Korean search, and enforce TTL", async (t) => {
   const f = setup(t);
-  f.handlers["memory.recap-settings"]!({ enabled: true, retentionDays: 30 });
-  const opened = await f.open();
-  const saveTool = opened.tools.find((tool: AgentToolDefinition) => tool.name === "memory_recap_save")!;
-  const lookupTool = opened.tools.find((tool: AgentToolDefinition) => tool.name === "memory_recap_lookup")!;
+  await f.call(recapSettings, { enabled: true, retentionDays: 30 });
+  f.setUser("이번 작업 내용을 요약해서 저장해 주세요.");
 
-  const badSecret = await saveTool.execute(saveTool.input.parse({
-    title: "비밀 포함", summary: "이메일 user@example.com 으로 전송하도록 수정했습니다.",
-  }), f.environment);
-  assert.deepEqual(badSecret.structuredContent, { status: "skipped", reason: "filtered_content" });
+  assert.deepEqual(await f.tool("memory_recap_save", { title: "비밀 포함", summary: "이메일 user@example.com 으로 전송하도록 수정했습니다." }),
+    { status: "skipped", reason: "filtered_content" });
 
-  const first = await saveTool.execute(saveTool.input.parse({
+  const first = await f.tool("memory_recap_save", {
     title: "인증 만료 처리", summary: "토큰 만료 검사를 추가하고 auth 모듈 테스트를 보강했습니다.", files: ["server/auth.ts"],
-  }), f.environment);
-  assert.equal((first.structuredContent as { status: string }).status, "saved");
-  const updated = await saveTool.execute(saveTool.input.parse({
+  });
+  assert.equal(first.status, "saved");
+  const updated = await f.tool("memory_recap_save", {
     title: "인증 만료 처리 완료", summary: "토큰 만료 검사와 테스트 보강을 완료했습니다.", files: ["server/auth.ts", "server/auth.test.ts"],
-  }), f.environment);
-  assert.equal((updated.structuredContent as { id: string }).id, (first.structuredContent as { id: string }).id);
+  });
+  assert.equal(updated.id, first.id);
 
-  const byKorean2Chars = (await lookupTool.execute(lookupTool.input.parse({ query: "인증" }), f.environment)).structuredContent as { recaps: { title: string; files: string[] }[] };
-  assert.equal(byKorean2Chars.recaps.length, 1);
-  assert.equal(byKorean2Chars.recaps[0]?.title, "인증 만료 처리 완료");
-  assert.deepEqual(byKorean2Chars.recaps[0]?.files, ["server/auth.ts", "server/auth.test.ts"]);
-
-  const byTrigram = (await lookupTool.execute(lookupTool.input.parse({ query: "auth.test" }), f.environment)).structuredContent as { recaps: { title: string }[] };
-  assert.equal(byTrigram.recaps.length, 1);
+  const { recaps } = await f.tool("memory_recap_lookup", { query: "인증" });
+  assert.equal(recaps.length, 1);
+  assert.equal(recaps[0]?.title, "인증 만료 처리 완료");
+  assert.deepEqual(recaps[0]?.files, ["server/auth.ts", "server/auth.test.ts"]);
+  assert.equal((await f.tool("memory_recap_lookup", { query: "auth.test" })).recaps.length, 1);
 
   f.workspace.projectId = "other-project";
-  const isolated = (await lookupTool.execute(lookupTool.input.parse({}), f.environment)).structuredContent as { recaps: unknown[] };
-  assert.deepEqual(isolated.recaps, []);
+  assert.deepEqual((await f.tool("memory_recap_lookup", {})).recaps, []);
 
   f.workspace.projectId = "project-a";
   f.advanceDays(31);
-  const expired = (await lookupTool.execute(lookupTool.input.parse({}), f.environment)).structuredContent as { recaps: unknown[] };
-  assert.deepEqual(expired.recaps, []);
+  assert.deepEqual((await f.tool("memory_recap_lookup", {})).recaps, []);
+  assert.equal((await f.call(recapSearch, { query: "" })).total, 0);
+});
 
-  const listed = recapSearch.output.parse(f.handlers["memory.recap.search"]!({ query: "" }));
-  assert.equal(listed.total, 0);
+test("expired recaps are hidden on read and deleted by the next save on the same host only", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true, retentionDays: 30 });
+  const save = async (title: string) => (await f.call(recapSave, { ...await f.target(), title, summary: "보관 기간 확인용 요약" })).status;
+  assert.equal(await save("이전 기록"), "saved");
+  f.host.id = "host-b";
+  assert.equal(await save("다른 호스트 기록"), "saved");
+  f.host.id = "host-a";
+  f.advanceDays(31);
+  assert.equal((await f.call(recapSearch, { query: "" })).total, 0);
+  assert.deepEqual((await f.tool("memory_recap_lookup", {})).recaps, []);
+  assert.deepEqual(f.rows().map((row) => row.title), ["이전 기록", "다른 호스트 기록"]);
+  assert.equal(await save("새 기록"), "saved");
+  assert.deepEqual(f.rows().map((row) => row.title), ["다른 호스트 기록", "새 기록"]);
+});
+
+test("lookup and search work while another connection holds the write lock", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  await f.call(recapSave, { ...await f.target(), title: "잠금 확인", summary: "읽기는 쓰기 잠금을 기다리지 않음" });
+  const other = new DatabaseSync(f.databasePath);
+  try {
+    other.exec("BEGIN IMMEDIATE");
+    assert.equal((await f.call(recapSearch, { query: "잠금" })).total, 1);
+    assert.equal((await f.tool("memory_recap_lookup", { query: "잠금" })).recaps.length, 1);
+  } finally { other.exec("ROLLBACK"); other.close(); }
 });
 
 test("settings recap search and delete respect optimistic generation and block child sessions", async (t) => {
   const f = setup(t);
-  f.handlers["memory.recap-settings"]!({ enabled: true });
-  const saved = recapSave.output.parse(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: "빌드 스크립트 정리", summary: "Windows PowerShell 호환 명령으로 빌드 스크립트를 정리함", archive: false,
-  }, f.environment));
+  await f.call(recapSettings, { enabled: true });
+  const target = await f.target();
+  const saved = await f.call(recapSave, { ...target, title: "빌드 스크립트 정리", summary: "Windows PowerShell 호환 명령으로 빌드 스크립트를 정리함" });
   assert.equal(saved.status, "saved");
+  const id = saved.id!;
 
-  const found = recapSearch.output.parse(f.handlers["memory.recap.search"]!({ query: "빌드", scope: { kind: "project" } }));
+  const found = await f.call(recapSearch, { query: "빌드", scope: { kind: "project" } });
   assert.equal(found.total, 1);
-  assert.ok(found.generation);
+  const generation = found.generation!;
 
-  assert.deepEqual(recapDelete.output.parse(f.handlers["memory.recap.delete"]!({ generation: "stale", id: saved.id! })), { status: "conflict" });
-  assert.deepEqual(recapDelete.output.parse(f.handlers["memory.recap.delete"]!({ generation: found.generation, id: saved.id! })), { status: "deleted" });
-  assert.deepEqual(recapDelete.output.parse(f.handlers["memory.recap.delete"]!({ generation: found.generation, id: saved.id! })), { status: "not_found" });
+  f.host.id = "host-b";
+  assert.equal((await f.call(recapSearch, { query: "" })).total, 0);
+  assert.deepEqual(await f.call(recapDelete, { generation, id }), { status: "not_found" });
+  f.host.id = "host-a";
+  assert.equal(f.rows().length, 1);
+
+  assert.deepEqual(await f.call(recapDelete, { generation: "stale", id }), { status: "conflict" });
+  assert.deepEqual(await f.call(recapDelete, { generation, id }), { status: "deleted" });
+  assert.deepEqual(await f.call(recapDelete, { generation, id }), { status: "not_found" });
 
   f.agent.parentAgentId = "parent-1";
-  assert.deepEqual(await f.handlers["memory.recap.draft"]!({ agentId: f.agent.id }, f.environment), { status: "ineligible" });
-  assert.deepEqual(await f.handlers["memory.recap.save"]!({
-    agentId: f.agent.id, title: "자식 요약", summary: "자식 대화는 저장되지 않아야 함", archive: false,
-  }, f.environment), { status: "ineligible" });
+  assert.deepEqual(await f.call(recapDraft, { agentId: f.agent.id }), { status: "ineligible" });
+  assert.deepEqual(await f.call(recapSave, { ...target, title: "자식 요약", summary: "자식 대화는 저장되지 않아야 함" }), { status: "ineligible" });
+});
+
+test("a changed database or scope is a conflict that neither saves nor archives", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const content = { title: "대상 확인", summary: "초안을 연 뒤 대상이 바뀜", archive: true };
+  const beforeScope = await f.target();
+  f.workspace.projectId = "project-b";
+  assert.deepEqual(await f.call(recapSave, { ...beforeScope, ...content }), { status: "conflict" });
+  f.workspace.projectId = "project-a";
+
+  f.handlers["memory.database"]!({ path: join(f.dir, "other.sqlite") });
+  assert.deepEqual(await f.call(recapSave, { ...beforeScope, ...content }), { status: "conflict" });
+  assert.equal((await f.call(recapSearch, { query: "" })).total, 0);
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.archivedCount, 0);
+  assert.equal(f.notices.length, 0);
+});
+
+test("retrying a save with the same request ID keeps one row with the latest text", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  const target = await f.target();
+  const first = await f.call(recapSave, { ...target, title: "첫 저장", summary: "처음 내용" });
+  assert.deepEqual(first, { status: "saved", id: target.requestId });
+  assert.deepEqual(await f.call(recapSave, { ...target, title: "다시 저장", summary: "최신 내용" }), first);
+  assert.deepEqual(f.rows().map(({ title, summary }) => [title, summary]), [["다시 저장", "최신 내용"]]);
+  assert.equal((await f.call(recapSearch, { query: "최신" })).total, 1);
+
+  f.host.id = "host-b";
+  assert.deepEqual(await f.call(recapSave, { ...target, title: "다른 호스트", summary: "덮어쓰면 안 됨" }), { status: "conflict" });
+  f.host.id = "host-a";
+  f.agent.id = "agent-other";
+  assert.deepEqual(await f.call(recapSave, { ...target, agentId: "agent-other", title: "다른 대화", summary: "덮어쓰면 안 됨" }), { status: "conflict" });
+  assert.deepEqual(f.rows().map(({ title }) => title), ["다시 저장"]);
+});
+
+test("a running conversation or one with children is not saved or archived", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const idle = { ...f.agent };
+  const content = { title: "보관 확인", summary: "실행 중이면 보관하지 않음" };
+  for (const change of [{ status: "running" }, { status: "initializing" }, { activeTurn: { turnId: "t" } }, { nextTurnPending: true },
+    { waitingOn: 1 }, { backgroundWork: { count: 1 } }]) {
+    Object.assign(f.agent, idle, change);
+    assert.deepEqual(await f.call(recapSave, { ...await f.target(), ...content, archive: true }), { status: "busy" });
+  }
+  Object.assign(f.agent, idle, { waitingOn: 0, backgroundWork: { count: 1 } });
+  f.children.push({ agent: { id: "child" } });
+  assert.deepEqual(await f.call(recapSave, { ...await f.target(), ...content, archive: true }), { status: "has_children" });
+  assert.deepEqual(f.childQueries, [{ filter: { labels: { "paseo.parent-agent-id": f.agent.id } }, includeBackground: true, page: { limit: 1 } }]);
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.archivedCount, 0);
+  assert.equal((await f.call(recapSave, { ...await f.target(), ...content })).status, "saved");
+});
+
+test("a turn that starts after the save prevents the archive but keeps the recap", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const append = f.handle.timeline.append;
+  f.handle.timeline.append = async (item) => { f.agent.status = "running"; return append(item); };
+  const result = await f.call(recapSave, { ...await f.target(), title: "경합", summary: "저장 직후 실행이 시작됨", archive: true });
+  assert.equal(result.status, "saved_archive_failed");
+  assert.equal(f.rows().length, 1);
+  assert.equal(f.archivedCount, 0);
+});
+
+test("a conversation that becomes a child after the save is not archived", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const append = f.handle.timeline.append;
+  f.handle.timeline.append = async (item) => { f.agent.parentAgentId = "parent-1"; return append(item); };
+  const result = await f.call(recapSave, { ...await f.target(), title: "자식 전환", summary: "저장 직후 자식이 됨", archive: true });
+  assert.equal(result.status, "saved_archive_failed");
+  assert.equal(f.rows().length, 1);
+  assert.equal(f.archivedCount, 0);
+});
+
+test("a change during the second child check prevents the archive but keeps the recap", async (t) => {
+  for (const change of [{ status: "running" }, { parentAgentId: "parent-1" }]) {
+    const f = setup(t);
+    await f.call(recapSettings, { enabled: true });
+    f.agent.activeTurn = null;
+    let checks = 0;
+    f.paseo.agents.list = async () => {
+      if (++checks === 2) Object.assign(f.agent, change);
+      return { entries: [], pageInfo: {} };
+    };
+    const result = await f.call(recapSave, { ...await f.target(), title: "보관 경합", summary: "자식 확인 중 상태가 바뀜", archive: true });
+    assert.equal(result.status, "saved_archive_failed");
+    assert.equal(checks, 2);
+    assert.equal(f.rows().length, 1);
+    assert.equal(f.archivedCount, 0);
+  }
+});
+
+test("scope, eligibility and activity are read again after checking for children", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const target = await f.target();
+  for (const [status, change] of [
+    ["conflict", () => { f.workspace.projectId = "project-b"; }],
+    ["ineligible", () => { f.agent.parentAgentId = "parent-1"; }],
+    ["ineligible", () => { f.agent.background = true; }],
+    ["busy", () => { f.agent.status = "running"; }],
+  ] as const) {
+    Object.assign(f.agent, { parentAgentId: null, background: false });
+    f.workspace.projectId = "project-a";
+    f.paseo.agents.list = async () => { change(); return { entries: [], pageInfo: {} }; };
+    assert.deepEqual(await f.call(recapSave, { ...target, title: "대상 변경", summary: "저장되면 안 됨", archive: true }), { status });
+  }
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.archivedCount, 0);
+});
+
+test("turning recaps off while a save checks for children stores nothing", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  f.agent.activeTurn = null;
+  const target = await f.target();
+  f.paseo.agents.list = async () => { await f.call(recapSettings, { enabled: false }); return { entries: [], pageInfo: {} }; };
+  assert.deepEqual(await f.call(recapSave, { ...target, title: "설정 꺼짐", summary: "저장되면 안 됨", archive: true }), { status: "disabled" });
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.archivedCount, 0);
+});
+
+test("memory_recap_save requires an explicit request in the current turn", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  const recap = { title: "작업 정리", summary: "인증 만료 처리를 정리했습니다." };
+  for (const text of ["인증 토큰 만료 검사를 추가해 주세요.", "작업 요약 화면을 고쳐줘", "이 파일을 저장해줘", "이 대화를 요약해줘. 저장하지 마",
+    "Write a recap but do not save it", "작업 요약 저장 기능의 버그만 검토해 주세요.", "작업 요약 저장 금지", 'Explain what "save a session recap" means.',
+    "작업 요약 화면을 수정하고 결과를 파일에 저장해 주세요.", "작업 요약 탭 고치고 설정 저장해줘", "작업을 마치고 문서를 요약해서 저장해줘",
+    "Save the patch. Then review the recap button.", "Save the recap settings", "Write a recap parser and save it to a file", "Write a recap parser and save it.", "Create a recap button and save it.",
+    "Summarize this session parser and save it", "Recap this button and save it", "Summarize this file and save it",
+    "How do I save a session recap?", "Explain how to save a recap", "The save recap button is broken", "대화 요약을 저장하는 코드를 고쳐줘", "작업 요약은 남기지 마",
+    '"이 대화를 요약해서 저장해줘"라고 하면 어떻게 되나요?', "이 대화 요약을 저장해야 하는지 알려줘", "Never save a recap of this", "Cancel the session recap", `이 대화를 요약해서 저장해줘 ${"가".repeat(500)}`]) {
+    f.setUser(text);
+    assert.deepEqual(await f.tool("memory_recap_save", recap), { status: "skipped", reason: "no_explicit_request" }, text);
+  }
+  assert.equal(f.rows().length, 0);
+  let turn = 0;
+  for (const text of ["이 대화의 작업 맥락을 요약해서 남겨줘", "Please save a session summary", "Save a recap of this",
+    "세션 요약 저장 부탁해", "작업 요약 저장해", "Can you save a recap?", "이번 작업 내용을 요약해서 저장해 주세요.", "이 대화를 요약해 주세요. 그리고 저장해 주세요.",
+    "지금까지 작업을 요약해서 DB에 꼭 저장해줘", "이 내용을 작업 요약으로 남겨줘", "Summarize this conversation and save it", "Save a summary of our session",
+    "Please save the current session summary.", "Write a recap of this session and save it.", "Create a session recap, then save it", "Summarize the current conversation briefly and save it",
+    "Don't forget the tests. Write a recap and save it", "/recap 말고 이 작업을 요약해서 기록해 주세요. 잊지 말고 저장해줘"]) {
+    f.setUser(text, `turn-ok-${++turn}`);
+    assert.equal((await f.tool("memory_recap_save", recap)).status, "saved", text);
+  }
+  f.setUser("가".repeat(600), "turn-slash", `${RECAP_REQUEST_PREFIX}1-abc`);
+  assert.equal((await f.tool("memory_recap_save", recap)).status, "saved");
+  assert.equal(f.rows().length, turn + 1);
+
+  // A request from an earlier turn does not authorize this one.
+  f.setUser("다음 버그를 고쳐줘", "turn-next");
+  f.page.entries.unshift(f.entry({ type: "user_message", text: "이 대화를 요약해서 저장해줘", clientMessageId: "old" }, 0, "turn-old"));
+  assert.equal((await f.tool("memory_recap_save", recap)).reason, "no_explicit_request");
+});
+
+test("a refusal later in the same turn cancels an earlier recap request", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  const recap = { title: "작업 정리", summary: "인증 만료 처리를 정리했습니다." };
+  const say = (...messages: [text: string, clientMessageId: string][]) => {
+    f.page.entries = messages.map(([text, clientMessageId], index) => f.entry({ type: "user_message", text, clientMessageId }, index + 1));
+  };
+  const natural: [string, string] = ["이 대화를 요약해서 저장해줘", "c1"];
+  const slash: [string, string] = ["작업 맥락을 정리해 저장해 주세요.", `${RECAP_REQUEST_PREFIX}1-abc`];
+  for (const request of [natural, slash]) {
+    for (const refusal of ["저장하지 마세요", "저장하지는 마세요", "남기지는 말아줘", "취소해줘", "아니 하지 마", "저장 취소", "never mind", "don't save it"]) {
+      say(request, [refusal, "c2"]);
+      assert.deepEqual(await f.tool("memory_recap_save", recap), { status: "skipped", reason: "no_explicit_request" }, refusal);
+    }
+  }
+  assert.equal(f.rows().length, 0);
+  say(slash, ["테스트 결과도 포함해줘", "c2"]);
+  assert.equal((await f.tool("memory_recap_save", recap)).status, "saved");
+  say(natural, ["저장하지 마세요", "c2"], ["다시 이 대화를 요약해서 저장해줘", "c3"]);
+  assert.equal((await f.tool("memory_recap_save", recap)).status, "saved");
+});
+
+test("memory_recap_lookup uses the settings and database that are current after loading the session", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true, retentionDays: 90 });
+  await f.call(recapSave, { ...await f.target(), title: "오래된 요약", summary: "45일 전에 저장함" });
+  f.advanceDays(45);
+  await f.call(recapSave, { ...await f.target(), title: "최근 요약", summary: "방금 저장함" });
+  const refresh = f.handle.refresh;
+  async function lookup(change: () => void) {
+    f.handle.refresh = async () => { change(); return refresh(); };
+    try { return (await f.tool("memory_recap_lookup", {})).recaps.map(({ title }) => title); } finally { f.handle.refresh = refresh; }
+  }
+  const settings = f.handlers["memory.recap-settings"]!;
+  assert.deepEqual(await lookup(() => {}), ["최근 요약", "오래된 요약"]);
+  assert.deepEqual(await lookup(() => settings({ retentionDays: 30 })), ["최근 요약"]);
+  assert.deepEqual(await lookup(() => settings({ enabled: false })), []);
+  settings({ enabled: true });
+  assert.deepEqual(await lookup(() => { f.agent.background = true; }), []);
+  f.agent.background = false;
+  assert.deepEqual(await lookup(() => f.handlers["memory.database"]!({ path: f.databasePath })), []);
+  assert.deepEqual(await lookup(() => {}), ["최근 요약"]);
+});
+
+test("memory_recap_save rechecks cancellation, settings, turn and database after reading the timeline", async (t) => {
+  const f = setup(t);
+  await f.call(recapSettings, { enabled: true });
+  const refetch = f.handle.timeline.refetch;
+  const controller = new AbortController();
+  for (const [reason, change, signal] of [
+    ["canceled", () => controller.abort(), controller.signal],
+    ["recaps_disabled", () => f.handlers["memory.recap-settings"]!({ enabled: false }), undefined],
+    ["unverified_turn", () => { f.agent.activeTurn = { turnId: "turn-2" }; }, undefined],
+    ["database_changed", () => f.handlers["memory.database"]!({ path: join(f.dir, "other.sqlite") }), undefined],
+  ] as [string, () => void, AbortSignal | undefined][]) {
+    await f.call(recapSettings, { enabled: true });
+    f.setUser("이 대화를 요약해서 저장해줘");
+    f.handle.timeline.refetch = async () => { change(); return refetch(); };
+    assert.deepEqual(await f.tool("memory_recap_save", { title: "작업 정리", summary: "조회 중 상태가 바뀌었습니다." }, signal),
+      { status: "skipped", reason });
+  }
+  assert.equal(f.rows().length, 0);
+  assert.equal((await f.call(recapSearch, { query: "" })).total, 0);
 });

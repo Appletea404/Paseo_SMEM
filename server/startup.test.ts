@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeMemory } from "../index.server.ts";
+import { defaultRecapSettings } from "../shared/recaps.ts";
 
 function harness(configPath: string) {
   const handlers: Record<string, (...args: any[]) => any> = {};
@@ -129,4 +130,31 @@ test("child sessions found only through the cached agent get no automatic memory
       assert.match(topLevel.appendSystemPrompt.join("\n"), /Approved host preference/);
     }
   } finally { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("damaged recap settings fall back to defaults without affecting the database or automatic memory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-startup-"));
+  const databasePath = join(dir, "memory.sqlite");
+  const configPath = join(dir, "settings.json");
+  try {
+    const first = harness(configPath);
+    first.handlers["memory.database"]!({ path: databasePath });
+    first.handlers["memory.auto-settings"]!({ learn: true, use: true });
+    await first.cleanup?.();
+    const valid = JSON.parse(readFileSync(configPath, "utf8"));
+    for (const recaps of [{ enabled: "yes" }, { retentionDays: 45 }, { unknown: 1 }, "broken", null]) {
+      writeFileSync(configPath, JSON.stringify({ ...valid, recaps }));
+      const { handlers, hooks, cleanup } = harness(configPath);
+      try {
+        const status = handlers["memory.status"]!({});
+        assert.equal(status.connectedPath, databasePath);
+        assert.equal(status.lastError, null);
+        assert.deepEqual(handlers["memory.auto-settings"]!({}), { learn: true, use: true });
+        assert.deepEqual(handlers["memory.recap-settings"]!({}), defaultRecapSettings);
+        const { tools } = await hooks["agent.open.before"]!({ request }, environment);
+        assert.ok(tools.some((tool: { name: string }) => tool.name === "memory_auto_learn"));
+        assert.ok(!tools.some((tool: { name: string }) => tool.name === "memory_recap_lookup"));
+      } finally { await cleanup?.(); }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
