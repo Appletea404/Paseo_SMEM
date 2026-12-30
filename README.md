@@ -63,6 +63,8 @@ In **Rules → Style rules**, set the phrases that trigger learning on the first
 
 When a new style overlaps an existing one, the saved style stays in effect until you choose between them on the comparison card. Select **Save rules** after changing the settings.
 
+![Shared Memory & Agents — Rules settings](images/memory-rules.png)
+
 ## Session recaps (Opt-in)
 
 You can save **work-context recaps for selected conversations** in a table separate from standing memories. This feature is off by default and activates only when you turn it on in the **Recaps** tab.
@@ -72,6 +74,24 @@ You can save **work-context recaps for selected conversations** in a table separ
   - Select **Recap & Archive** above the composer to generate an editable draft with zero extra LLM calls (from recent requests, touched files, and the latest outcome), then choose **Save & Archive** or **Save only**.
   - Select **Generate with AI** in the popover to run a tool-restricted background helper via a subscription CLI already signed into Paseo (`Claude`, `Codex`, `OMP`, `Antigravity`) with no separate API key (custom CLI model and minimal thinking can be configured in Settings), or run `/recap` to ask the active agent directly. AI generation works only for conversations that belong to a project, and only with providers whose tool permissions can be restricted. Other providers are marked as unsupported in Settings.
 - **Automatic retention:** Recaps older than your selected retention period (30, 60, or 90 days) are hidden from lookup immediately and deleted on the next save.
+
+### Screenshots
+
+**1. Opt-in settings & subscription CLI model selector (Settings → Recaps)**
+
+![Session recaps settings and subscription CLI model selector](images/recap-settings.png)
+
+**2. Recap & Archive popover above the composer (Zero-LLM draft & AI generation)**
+
+![Recap & Archive popover with generated AI summary](images/recap-popover.png)
+
+**3. Saved recap card in the conversation timeline**
+
+![Saved session recap timeline card and composer pills](images/recap-timeline.png)
+
+**4. Searching and managing saved recaps**
+
+![Saved session recaps list and search in Settings](images/recap-saved-list.png)
 
 ## Attach an existing agent
 
