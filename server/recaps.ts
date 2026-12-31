@@ -5,12 +5,12 @@ import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/serv
 import { parentAgentLabel } from "../shared/agents.ts";
 import {
   defaultRecapSettings, recapDelete, recapDraft, recapLookupInput, recapModels, recapSave, recapSavedItem,
-  recapSaveToolInput, recapSearch, recapSettings, recapSettingsChanged, recapSummarize, RECAP_REQUEST_PREFIX,
-  type RecapEntry, type RecapScope, type RecapSettings,
+  recapSaveToolInput, recapSearch, recapSettings, recapSettingsChanged, recapSummarize, RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE,
+  RECAP_REQUEST_PREFIX, type RecapEntry, type RecapScope, type RecapSettings,
 } from "../shared/recaps.ts";
-import { autoEligible, currentInteraction, isChildSession } from "./auto-memory.ts";
+import { autoEligible, autoSessionEligible, currentInteraction, isChildSession } from "./auto-memory.ts";
 import { session } from "./context.ts";
-import { createRecapSummarizer, readRecapModelCatalog, recapHelperDirectory } from "./recap-helper.ts";
+import { createRecapSummarizer, readRecapModelCatalog, recapHelperDirectory, type ArchivedRecapJob } from "./recap-helper.ts";
 import { readRuntimeConfig, writeRuntimeConfig } from "./runtime.ts";
 
 type Paseo = Parameters<typeof session>[0];
@@ -298,6 +298,18 @@ export class RecapStore {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
+  savedSince(hostId: string, agentId: string, sinceMs: number): boolean {
+    const handle = this.access();
+    if (!handle) return false;
+    const { db } = handle;
+    db.exec("BEGIN");
+    try {
+      const row = db.prepare("SELECT 1 FROM session_recaps WHERE host_id = ? AND agent_id = ? AND created_at_ms >= ? LIMIT 1").get(hostId, agentId, sinceMs);
+      db.exec("COMMIT");
+      return Boolean(row);
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
+
   lookup(generation: string, hostId: string, scope: RecapScope, query: string, limit: number, retentionDays: number, now: number) {
     const handle = this.access();
     if (!handle || handle.generation !== generation) return [];
@@ -366,12 +378,13 @@ export function registerRecaps(
 ) {
   const store = new RecapStore(access);
   const listeners = new Set<(settings: RecapSettings) => void>();
+  const helperDirectory = recapHelperDirectory(configPath);
   const summarizer = createRecapSummarizer({
     readSettings: () => readRecapSettings(configPath),
     extractFiles,
     redact: redactRecapText,
     isSafe: safeRecapText,
-    helperDirectory: recapHelperDirectory(configPath),
+    helperDirectory,
     deleteHelper,
   });
 
@@ -400,6 +413,7 @@ export function registerRecaps(
     if (Object.keys(changes).length === 0) return current;
     const updated: RecapSettings = {
       enabled: changes.enabled ?? current.enabled,
+      autoOnArchive: changes.autoOnArchive ?? current.autoOnArchive,
       retentionDays: changes.retentionDays ?? current.retentionDays,
       customModel: changes.customModel ?? current.customModel,
       provider: changes.provider ?? current.provider,
@@ -409,7 +423,10 @@ export function registerRecaps(
     };
     writeRuntimeConfig(configPath, { ...config, recaps: updated });
     const modelKeys = ["customModel", "provider", "model", "disableThinking", "thinkingOptionId"] as const;
-    if (!updated.enabled || modelKeys.some((key) => updated[key] !== current[key])) summarizer.cancelAll();
+    const modelChanged = modelKeys.some((key) => updated[key] !== current[key]);
+    if (!updated.enabled || modelChanged) summarizer.cancelAll();
+    if (!updated.enabled || !updated.autoOnArchive) summarizer.cancelArchived("Auto recap on archive was turned off.");
+    else if (modelChanged) summarizer.cancelArchived("Recap model settings changed.");
     emit(updated);
     return updated;
   });
@@ -425,6 +442,50 @@ export function registerRecaps(
     listeners.add(send);
     try { send(readRecapSettings(configPath)); } catch { send(defaultRecapSettings); }
     return () => { listeners.delete(send); };
+  });
+
+  server.addHook("agent.archive.after", async ({ agent, archivedAt }, { paseo }) => {
+    if (agent.background || agent.parentAgentId || !agent.workspaceId || relative(helperDirectory, agent.cwd) === "") return;
+    const settings = readRecapSettings(configPath);
+    if (!settings.enabled || !settings.autoOnArchive) return;
+    const skipped = (reason: string) => console.warn(`[paseo-smem] skipped auto recap on archive: ${compactLine(reason, 200)}`);
+    const generation = access()?.generation;
+    if (!generation) return skipped("database unavailable");
+    const check: ArchivedRecapJob["check"] = ({ agent: current, context }, timelineUserAt) => {
+      const latest = readRecapSettings(configPath);
+      if (!latest.enabled || !latest.autoOnArchive) throw new Error("Auto recap on archive was turned off.");
+      if (access()?.generation !== generation) throw new Error("The database changed.");
+      if (!autoSessionEligible(current) || current.labels[RECAP_HELPER_LABEL] === RECAP_HELPER_PURPOSE) {
+        throw new Error("This conversation is excluded from automatic recaps.");
+      }
+      let since = Date.parse(current.lastUserMessageAt ?? "");
+      if (!Number.isFinite(since) && timelineUserAt !== undefined) {
+        since = timelineUserAt ?? (current.lastUserMessageAt != null ? NaN : Date.parse(current.createdAt));
+      }
+      // Without a readable time there is no proof of a duplicate.
+      if (Number.isFinite(since) && store.savedSince(context.serverId, current.id, since)) {
+        throw new Error("A recap was already saved after the last user message.");
+      }
+    };
+    summarizer.enqueueArchived({
+      agentId: agent.id,
+      archivedAt,
+      paseo,
+      check,
+      // Must stay synchronous so the checks still hold when the row is written.
+      save(source, { title, summary, files }, lastUserAt) {
+        check(source, lastUserAt);
+        if (!safeRecapText(title) || !safeRecapText(summary)) throw new Error("The generated recap contains sensitive text.");
+        const saved = store.save({
+          generation, hostId: source.context.serverId, scope: scopeOf(source.context), agentId: source.agent.id,
+          title, summary, files: cleanFiles(files, source.context.cwd), origin: "agent",
+          retentionDays: readRecapSettings(configPath).retentionDays, now: now(),
+        });
+        if (saved.status !== "saved") throw new Error("The database changed or is unavailable.");
+        console.info("[paseo-smem] saved an automatic session recap on archive");
+      },
+      skipped,
+    });
   });
 
   server.handle(recapDraft, async ({ agentId }, { paseo }) => {

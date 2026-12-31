@@ -104,10 +104,14 @@ test("runRestrictedHelper immediately denies any tool permission raised by a hel
 
 type Message = { type: "user_message" | "assistant_message"; text: string };
 type HelperInput = { config: Record<string, unknown>; labels: Record<string, string>; background: boolean };
+const ARCHIVED_AT = "2026-06-01T00:00:00.000Z";
 
 function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "paseo-smem-helper-"));
-  const log = { workspaces: 0, helpers: [] as HelperInput[], prompts: [] as string[], archived: [] as string[], deleted: [] as string[], refetches: [] as object[] };
+  const log = {
+    workspaces: 0, helpers: [] as HelperInput[], prompts: [] as string[], archived: [] as string[], deleted: [] as string[], refetches: [] as object[],
+    modelQueries: 0, saved: [] as string[], skipped: [] as string[],
+  };
   const state = {
     settings: { ...defaultRecapSettings, enabled: true, customModel: true, provider: "claude", model: "claude-haiku-4-5" } as RecapSettings,
     projectId: "prj-a" as string | null,
@@ -119,11 +123,11 @@ function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
     pageSize: Infinity,
     modes: [{ id: "plan", colorTier: "planning" }] as { id: string; colorTier: string }[],
     catalog: { models: [{ id: "claude-haiku-4-5", label: "Haiku", thinkingOptions: [{ id: "off", label: "Off" }, { id: "high", label: "High" }] }] } as
-      { error?: string; models?: { id: string; label: string; thinkingOptions?: { id: string; label: string }[] }[] },
+      { error?: string; models?: { id: string; label: string; isSelectable?: boolean; thinkingOptions?: { id: string; label: string }[] }[] },
     workspaceId: "ws-helper",
     createWorkspace: async () => {},
     createHelper: async () => {},
-    agent: { parentAgentId: null as string | null, workspaceId: "ws-src", model: "gemini-4-neon", background: false },
+    agent: { parentAgentId: null as string | null, workspaceId: "ws-src", model: "gemini-4-neon", background: false, archivedAt: null as string | null },
     run: async (): Promise<object> => ({ status: "idle", lastMessage: '{"title":"Opt-in 작업 요약 구현","summary":"server/recaps.ts에 구독제 CLI 요약 기능을 추가함"}' }),
     archive: async (): Promise<object> => ({ archivedAt: "2026-06-01T00:00:00Z", error: null }),
   };
@@ -143,6 +147,7 @@ function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
       agent: {
         id, provider: "antigravity", labels: {}, internal: false, title: state.title, ...state.agent,
       },
+      project: state.projectId ? { projectKey: state.projectId, workspaceName: "Paseo_SMEM" } : null,
     }),
     timeline: {
       refetch: async (options: { direction: string; cursor?: { seq: number } }) => {
@@ -190,7 +195,7 @@ function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
     },
     providers: {
       snapshot: async () => ({ entries: [{ provider: "claude", enabled: true, status: "ready", modes: state.modes }] }),
-      listModels: async () => state.catalog,
+      listModels: async () => { log.modelQueries++; return state.catalog; },
     },
   };
   function request(input: { action: "start" | "status" | "cancel"; agentId?: string; jobId?: string }) {
@@ -201,6 +206,15 @@ function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
     const started = request({ action: "start", agentId: agentId ?? "agent-src" });
     assert.ok(started.state === "running");
     return started.jobId;
+  }
+  function archive(agentId: string) {
+    state.agent.archivedAt = ARCHIVED_AT;
+    summarizer.enqueueArchived({
+      agentId, archivedAt: ARCHIVED_AT, paseo: paseo as never,
+      check: () => {},
+      save: (source) => { log.saved.push(source.agent.id); },
+      skipped: (reason) => { log.skipped.push(`${agentId}: ${reason}`); },
+    });
   }
   async function until(check: () => boolean) {
     for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -217,7 +231,7 @@ function fixture(t: TestContext, overrides: Partial<RecapSummarizerDeps> = {}) {
     assert.match(result.error, message);
   }
   const payload = () => JSON.parse(log.prompts.at(-1)!.split("\n").at(-1)!) as { currentTitle: string | null; files: string[]; messages: { text: string }[] };
-  return { summarizer, state, log, paseo, request, start, until, finish, fails, payload };
+  return { summarizer, state, log, paseo, request, start, archive, until, finish, fails, payload };
 }
 
 const never = () => new Promise<object>(() => {});
@@ -257,15 +271,19 @@ test("the model catalog lists ready providers that cannot be restricted", async 
   const catalog = recapModels.output.parse(await readRecapModelCatalog(f.paseo as never, ""));
   assert.deepEqual(catalog.providers, ["claude", "goose", "antigravity", "omp"]);
   assert.deepEqual(catalog.unsupportedProviders, ["goose", "antigravity"]);
+
+  f.paseo.providers.listModels = async () => { throw new Error("model query timed out"); };
+  assert.deepEqual(recapModels.output.parse(await readRecapModelCatalog(f.paseo as never, "claude")),
+    { ...catalog, models: [], error: "model query timed out" });
 });
 
 test("minimal thinking stops before creating a helper when the lowest level cannot be determined", async (t) => {
   const f = fixture(t);
   const model = { id: "claude-haiku-4-5", label: "Haiku" };
   f.state.catalog = { error: "catalog offline", models: [model] };
-  await f.fails(/thinking levels/);
+  await f.fails(/Could not load the models of "claude": catalog offline/);
   f.state.catalog = { models: [{ ...model, id: "other" }] };
-  await f.fails(/thinking levels/);
+  await f.fails(/not in the list of selectable models/);
   f.state.catalog = { models: [{ ...model, thinkingOptions: [{ id: "adaptive", label: "Adaptive" }] }] };
   await f.fails(/No known low thinking level/);
   assert.equal(f.log.workspaces, 0);
@@ -275,6 +293,120 @@ test("minimal thinking stops before creating a helper when the lowest level cann
   f.state.settings.thinkingOptionId = "high";
   assert.equal((await f.finish(f.start())).state, "done");
   assert.equal("thinkingOptionId" in f.log.helpers[0]!.config, false);
+});
+
+test("a saved model or thinking level missing from the catalog stops before a workspace is created", async (t) => {
+  const f = fixture(t);
+  const model = { id: "claude-haiku-4-5", label: "Haiku", thinkingOptions: [{ id: "low", label: "Low" }] };
+  Object.assign(f.state.settings, { disableThinking: false, thinkingOptionId: "low" });
+  for (const [catalog, message] of [
+    [{ error: "catalog offline" }, /Could not load the models/],
+    [{}, /did not return a model catalog/],
+    [{ models: [{ ...model, id: "other" }] }, /not in the list of selectable models/],
+    [{ models: [{ ...model, isSelectable: false }] }, /not in the list of selectable models/],
+    [{ models: [{ ...model, thinkingOptions: [] }] }, /Thinking level "low" is not available/],
+    [{ models: [{ ...model, thinkingOptions: [{ id: "high", label: "High" }] }] }, /Thinking level "low" is not available/],
+  ] as [typeof f.state.catalog, RegExp][]) {
+    f.state.catalog = catalog;
+    await f.fails(message);
+  }
+  assert.equal(f.log.workspaces, 0);
+
+  f.state.catalog = { models: [model] };
+  assert.equal((await f.finish(f.start())).state, "done");
+  assert.equal(f.log.helpers[0]?.config.thinkingOptionId, "low");
+  f.state.settings.thinkingOptionId = "";
+  assert.equal((await f.finish(f.start())).state, "done");
+  assert.equal("thinkingOptionId" in f.log.helpers[1]!.config, false);
+});
+
+test("the conversation's own model is looked up only to minimize thinking and may be a hidden alias", async (t) => {
+  const f = fixture(t);
+  f.paseo.providers.snapshot = async () => ({ entries: [{ provider: "antigravity", enabled: true, status: "ready", modes: f.state.modes }] });
+  Object.assign(f.state.settings, { customModel: false, disableThinking: false });
+  assert.equal((await f.finish(f.start())).state, "done");
+  assert.equal(f.log.modelQueries, 0);
+  f.state.settings.disableThinking = true;
+  f.state.catalog = { models: [{ id: f.state.agent.model, label: "Gemini", isSelectable: false }] };
+  assert.equal((await f.finish(f.start())).state, "done");
+  assert.equal(f.log.modelQueries, 1);
+});
+
+test("automatic recaps run one at a time in order and leave a slot for a manual one", async (t) => {
+  const f = fixture(t);
+  const releases: (() => void)[] = [];
+  const { run } = f.state;
+  f.state.run = async () => { await new Promise<void>((resolve) => { releases.push(resolve); }); return run(); };
+  for (const id of ["auto-1", "auto-2", "auto-3"]) f.archive(id);
+  await f.until(() => releases.length === 1);
+  const manual = f.start("manual-1");
+  await f.until(() => releases.length === 2);
+  assert.equal(f.log.helpers.length, 2);
+  releases[1]!();
+  assert.equal((await f.finish(manual, "manual-1")).state, "done");
+  assert.deepEqual(f.log.saved, []);
+  assert.equal(f.log.helpers.length, 2);
+  for (const index of [0, 2, 3]) {
+    await f.until(() => releases.length > index);
+    releases[index]!();
+  }
+  await f.until(() => f.log.saved.length === 3);
+  assert.deepEqual(f.log.saved, ["auto-1", "auto-2", "auto-3"]);
+  assert.deepEqual(f.log.skipped, []);
+});
+
+test("an automatic recap waits for a slot while two manual ones are running", async (t) => {
+  const f = fixture(t);
+  const { run } = f.state;
+  f.state.run = never;
+  const jobId = f.start("manual-1");
+  f.start("manual-2");
+  await f.until(() => f.log.prompts.length === 2);
+  f.archive("auto-1");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(f.log.helpers.length, 2);
+  assert.deepEqual(f.log.skipped, []);
+  f.state.run = run;
+  f.request({ action: "cancel", agentId: "manual-1", jobId });
+  await f.until(() => f.log.saved.length === 1);
+  assert.deepEqual(f.log.skipped, []);
+});
+
+test("the automatic queue ignores duplicates, has a limit, and is emptied by a cancel", async (t) => {
+  const f = fixture(t);
+  const { run } = f.state;
+  f.state.run = never;
+  f.archive("auto-1");
+  f.archive("auto-1");
+  await f.until(() => f.log.prompts.length === 1);
+  f.archive("auto-1");
+  for (let i = 2; i <= 20; i++) f.archive(`auto-${i}`);
+  f.archive("auto-20");
+  assert.deepEqual(f.log.skipped, []);
+  f.archive("auto-21");
+  assert.equal(f.log.skipped.length, 1);
+  assert.match(f.log.skipped[0]!, /^auto-21: Too many/);
+
+  f.summarizer.cancelArchived("turned off");
+  await f.until(() => f.log.skipped.length === 2);
+  assert.equal(f.log.skipped[1], "auto-1: turned off");
+  assert.deepEqual(f.log.deleted, ["helper-1"]);
+  f.state.run = run;
+  f.archive("auto-22");
+  await f.until(() => f.log.saved.length === 1);
+  assert.deepEqual(f.log.saved, ["auto-22"]);
+  assert.equal(f.log.helpers.length, 2);
+});
+
+test("a finished automatic recap is saved even when cleanup outlasts the time limit", async (t) => {
+  const f = fixture(t, { timeoutMs: 300 });
+  f.state.archive = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return { archivedAt: ARCHIVED_AT, error: null };
+  };
+  f.archive("auto-1");
+  await f.until(() => f.log.saved.length + f.log.skipped.length === 1);
+  assert.deepEqual(f.log.saved, ["auto-1"]);
 });
 
 test("the helper never runs in the source workspace", async (t) => {

@@ -62,6 +62,17 @@ test("selection, cancellation, scope filtering and confirmation identity", () =>
   } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a closed service no longer hands out its database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
+  const service = new MemoryService();
+  try {
+    service.configure(join(dir, "memory.sqlite"));
+    assert.ok(service.database());
+    service.close();
+    assert.equal(service.database(), undefined);
+  } finally { service.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("failed initialization leaves the existing database available", () => {
   const dir = mkdtempSync(join(tmpdir(), "paseo-smem-"));
   const service = new MemoryService();

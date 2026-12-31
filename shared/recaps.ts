@@ -10,6 +10,7 @@ export type RecapRetentionDays = z.infer<typeof recapRetentionDaysSchema>;
 
 export const recapSettingsSchema = z.object({
   enabled: z.boolean(),
+  autoOnArchive: z.boolean(),
   retentionDays: recapRetentionDaysSchema,
   customModel: z.boolean(),
   provider: z.string().max(120),
@@ -21,6 +22,7 @@ export type RecapSettings = z.output<typeof recapSettingsSchema>;
 
 export const defaultRecapSettings: RecapSettings = {
   enabled: false,
+  autoOnArchive: false,
   retentionDays: 60,
   customModel: false,
   provider: "",

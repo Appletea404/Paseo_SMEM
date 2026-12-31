@@ -8,7 +8,7 @@ import {
 } from "../shared/recaps.ts";
 import { paseoCli } from "./attach-existing.ts";
 import { isChildSession } from "./auto-memory.ts";
-import { sameContext, session } from "./context.ts";
+import { archivedSession, sameContext, session } from "./context.ts";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -25,6 +25,7 @@ const RESULT_TTL_MS = 300_000;
 const CLEANUP_TIMEOUT_MS = 15_000;
 const SHUTDOWN_TIMEOUT_MS = 1_500;
 const MAX_RUNNING_JOBS = 2;
+const MAX_ARCHIVED_QUEUE = 20;
 export const MAX_TIMELINE_PAGES = 8;
 export const MAX_INPUT_CHARS = 24_000;
 export const MAX_RAW_MESSAGE_CHARS = 16_000;
@@ -233,7 +234,7 @@ export async function readRecapModelCatalog(paseo: Paseo, provider: string) {
   const unsupportedProviders = (await Promise.all(enabled.filter((entry) => entry.status === "ready").map(async (entry) =>
     helperRestrictionsFor(entry.provider, await readModes(paseo, entry.provider, entry.modes)).supported ? [] : [entry.provider]))).flat();
   if (!provider) return { providers, providerLabels, unsupportedProviders, models: [], error: null };
-  const result = await paseo.providers.listModels(provider);
+  const result = await paseo.providers.listModels(provider).catch((error: unknown) => ({ models: undefined, error: errorText(error) }));
   if (result.error || !result.models) {
     return { providers, providerLabels, unsupportedProviders, models: [], error: result.error || "The provider did not return a model catalog." };
   }
@@ -289,7 +290,9 @@ async function readConversationRounds(
   redact: (text: string) => string,
   signal: JobSignal,
 ) {
-  const messages: { seq: number; role: "user" | "assistant"; text: string }[] = [];
+  const messages: { seq: number; at: number; role: "user" | "assistant"; text: string }[] = [];
+  // True only when the end of the timeline was reached, not the round or page limit.
+  let complete = false;
   let rounds = 0;
   let cursor: NonNullable<Parameters<TimelineHandle["refetch"]>[0]>["cursor"];
   for (let pages = 0; pages < MAX_TIMELINE_PAGES; pages++) {
@@ -301,27 +304,28 @@ async function readConversationRounds(
       ...(cursor ? { cursor } : {}),
     });
     if (page.error || (page.reset && cursor)) throw new Error(page.error || "Could not read the conversation.");
-    if (!cursor && page.entries.length === 0 && !page.startCursor && !page.endCursor) return messages;
+    if (!cursor && page.entries.length === 0 && !page.startCursor && !page.endCursor) return { messages, complete: true };
     const entries = direction === "tail" ? [...page.entries].reverse() : page.entries;
     for (const entry of entries) {
       const item = entry.item;
       if (item.type !== "user_message" && item.type !== "assistant_message") continue;
       if (item.type === "user_message" && /<\/?paseo-(?:system|message)\b/i.test(item.text)) continue;
       if (item.type === "user_message") rounds += 1;
-      if (direction === "after" && rounds > count) return messages;
+      if (direction === "after" && rounds > count) return { messages, complete };
       if (direction === "after" && rounds === 0) continue;
       const cleaned = redact(item.text.slice(0, MAX_RAW_MESSAGE_CHARS)).slice(0, item.type === "user_message" ? 1500 : 1200);
-      if (cleaned) messages.push({ seq: entry.seqStart, role: item.type === "user_message" ? "user" : "assistant", text: cleaned });
-      if (direction === "tail" && rounds === count) return messages.reverse();
+      messages.push({ seq: entry.seqStart, at: Date.parse(entry.timestamp), role: item.type === "user_message" ? "user" : "assistant", text: cleaned });
+      if (direction === "tail" && rounds === count) return { messages: messages.reverse(), complete };
     }
-    if (!(direction === "tail" ? page.hasOlder : page.hasNewer)) break;
+    complete = !(direction === "tail" ? page.hasOlder : page.hasNewer);
+    if (complete) break;
     const next = direction === "tail" ? page.startCursor : page.endCursor;
     if (!next || (cursor && (next.epoch !== cursor.epoch || (direction === "tail" ? next.seq >= cursor.seq : next.seq <= cursor.seq)))) {
       throw new Error("Could not read the conversation.");
     }
     cursor = next;
   }
-  return direction === "tail" ? messages.reverse() : messages;
+  return { messages: direction === "tail" ? messages.reverse() : messages, complete };
 }
 
 function buildPrompt(language: "ko" | "en" | undefined, title: string, files: readonly string[], messages: readonly Message[]) {
@@ -400,34 +404,58 @@ interface RecapJob {
   state: RecapSummarizeState;
 }
 
+type Source = Awaited<ReturnType<typeof session>> & Pick<Awaited<ReturnType<typeof session>>["agent"], "provider" | "model"> & { config: RecapSettings };
+// Time of the newest user message in the timeline: undefined before it is read, null when there is none,
+// NaN when its time is unreadable or it lies beyond the page limit.
+type LastUserAt = number | null | undefined;
+type ExpectedSource = Pick<Source, "context" | "provider" | "model"> & { lastUserAt: LastUserAt };
+type RecapTarget = { agentId: string; archivedAt?: string; check?: (source: Source, lastUserAt?: LastUserAt) => void };
+
+export interface ArchivedRecapJob {
+  agentId: string;
+  archivedAt: string;
+  paseo: Paseo;
+  check(source: Source, lastUserAt?: LastUserAt): void;
+  save(source: Source, recap: { title: string; summary: string; files: string[] }, lastUserAt: LastUserAt): void;
+  skipped(reason: string): void;
+}
+
 export function createRecapSummarizer(deps: RecapSummarizerDeps) {
   const jobs = new Map<string, RecapJob>();
   const active = new Set<Promise<void>>();
+  // The running job stays first until it ends, so the same archive event cannot be queued twice.
+  const archived: ArchivedRecapJob[] = [];
+  let archivedController: RecapJob["controller"] | undefined;
+  let draining = false;
+  let disposed = false;
   // Resources that finish being created after their job ended. They no longer hold a job slot.
   const reclaiming = new Set<Promise<void>>();
   const deleteHelper = deps.deleteHelper ?? defaultDeleteHelper;
   const timeoutMs = deps.timeoutMs ?? JOB_TIMEOUT_MS;
 
-  async function openSource(agentId: string, paseo: Paseo) {
-    const source = await session(paseo, agentId);
-    if (isChildSession(source.agent) || source.agent.background || source.agent.internal) {
+  async function openSource(target: RecapTarget, paseo: Paseo, lastUserAt?: LastUserAt): Promise<Source> {
+    const opened = await (target.archivedAt ? archivedSession(paseo, target.agentId, target.archivedAt) : session(paseo, target.agentId));
+    if (isChildSession(opened.agent) || opened.agent.background || opened.agent.internal) {
       throw new Error("Child or background conversations cannot be summarized.");
     }
     const config = deps.readSettings();
     if (!config.enabled) throw new Error("Session recaps are disabled in settings.");
-    const { provider, model } = config.customModel ? config : source.agent;
-    return { config, provider, model, ...source };
+    const { provider, model } = config.customModel ? config : opened.agent;
+    const source = { config, provider, model, ...opened };
+    target.check?.(source, lastUserAt);
+    return source;
   }
 
-  type Source = Awaited<ReturnType<typeof openSource>>;
-  async function confirmSource(agentId: string, paseo: Paseo, expected: Pick<Source, "context" | "provider" | "model">) {
-    const latest = await openSource(agentId, paseo);
+  async function confirmSource(target: RecapTarget, paseo: Paseo, expected: ExpectedSource) {
+    const latest = await openSource(target, paseo, expected.lastUserAt);
     if (!sameContext(expected.context, latest.context)) throw new Error("The conversation moved to another workspace. Try again.");
     if (latest.provider !== expected.provider || latest.model !== expected.model) throw new Error("The recap model changed. Try again.");
+    return latest;
   }
 
-  async function prepare(agentId: string, paseo: Paseo, signal: JobSignal, language?: "ko" | "en") {
-    const { config, provider, model, handle: source, context, agent: original } = await openSource(agentId, paseo);
+  async function prepare(target: RecapTarget, paseo: Paseo, signal: JobSignal, language?: "ko" | "en") {
+    const opened = await openSource(target, paseo);
+    const { config, provider, model, handle: source, context, agent: original } = opened;
     if (!context.projectId) throw new Error("AI recaps are available only for conversations that belong to a project.");
     if (config.customModel && (!config.provider || !config.model)) {
       throw new Error("Choose a subscription CLI provider and model in Recaps settings first.");
@@ -446,13 +474,23 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
     let thinkingOptionId = config.customModel
       ? config.thinkingOptionId || undefined
       : original.effectiveThinkingOptionId ?? original.thinkingOptionId ?? undefined;
-    if (config.disableThinking) {
+    if (config.customModel || config.disableThinking) {
       const catalog = await paseo.providers.listModels(provider);
-      const selected = catalog.error ? undefined : catalog.models?.find((entry) => entry.id === model);
-      if (!selected) throw new Error(`Could not check the thinking levels of "${provider}/${model}".`);
-      thinkingOptionId = lowestThinkingOptionId(selected.thinkingOptions);
-      if (selected.thinkingOptions?.length && !thinkingOptionId) {
-        throw new Error(`No known low thinking level for "${provider}/${model}". Turn off minimal thinking in Recaps settings or choose another model.`);
+      if (catalog.error || !catalog.models) {
+        throw new Error(`Could not load the models of "${provider}": ${catalog.error || "the provider did not return a model catalog"}.`);
+      }
+      const selected = catalog.models.find((entry) => entry.id === model);
+      // A conversation may run on a hidden alias, but a saved choice must still be selectable.
+      if (!selected || (config.customModel && selected.isSelectable === false)) {
+        throw new Error(`Model "${provider}/${model}" is not in the list of selectable models. Choose another model in Recaps settings.`);
+      }
+      if (config.disableThinking) {
+        thinkingOptionId = lowestThinkingOptionId(selected.thinkingOptions);
+        if (selected.thinkingOptions?.length && !thinkingOptionId) {
+          throw new Error(`No known low thinking level for "${provider}/${model}". Turn off minimal thinking in Recaps settings or choose another model.`);
+        }
+      } else if (thinkingOptionId && !selected.thinkingOptions?.some(({ id }) => id === thinkingOptionId)) {
+        throw new Error(`Thinking level "${thinkingOptionId}" is not available for "${provider}/${model}". Choose another level in Recaps settings.`);
       }
     }
 
@@ -461,11 +499,17 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       readConversationRounds(source.timeline, "tail", 5, deps.redact, signal),
       source.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 }),
     ]);
+    const lastUserAt = recent.messages.filter(({ role }) => role === "user").at(-1)?.at ?? (recent.complete ? null : NaN);
+    target.check?.(opened, lastUserAt);
     const files = tail.error ? [] : deps.extractFiles(tail.entries, context.cwd);
     const title = deps.redact(original.title ?? "").slice(0, 120).trim();
-    const collected = [...new Map([...first, ...recent].map((m) => [m.seq, m])).values()]
+    const collected = [...new Map([...first.messages, ...recent.messages].map((m) => [m.seq, m])).values()]
+      .filter(({ text }) => text)
       .sort((a, b) => a.seq - b.seq)
       .map(({ role, text }) => ({ role, text }));
+    if (target.archivedAt && !(["user", "assistant"] as const).every((role) => collected.some((message) => message.role === role))) {
+      throw new Error("This conversation has no completed exchange to summarize.");
+    }
     const sentFiles = [...files];
     while (sentFiles.length && buildPrompt(language, title, sentFiles, []).length > MAX_INPUT_CHARS / 2) sentFiles.pop();
     const messages = fitMessages(collected, MAX_INPUT_CHARS - buildPrompt(language, title, sentFiles, []).length);
@@ -474,9 +518,10 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       throw new Error("The conversation contains sensitive text that could not be removed. Nothing was sent.");
     }
 
-    await confirmSource(agentId, paseo, { context, provider, model });
+    const expected = { context, provider, model, lastUserAt };
+    await confirmSource(target, paseo, expected);
     return {
-      context, projectId: context.projectId, provider, model, restrictions, thinkingOptionId, files,
+      expected, context, projectId: context.projectId, provider, model, restrictions, thinkingOptionId, files,
       prompt: buildPrompt(language, title, sentFiles, messages), fallbackTitle: title || messages[0]!.text.slice(0, 60),
     };
   }
@@ -510,13 +555,13 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
   }
 
   async function summarize(
-    agentId: string,
+    target: RecapTarget,
     paseo: Paseo,
     signal: JobSignal,
     language?: "ko" | "en",
-  ): Promise<Extract<RecapSummarizeState, { state: "done" }>> {
-    const { context, projectId, provider, model, restrictions, thinkingOptionId, files, prompt, fallbackTitle } =
-      await untilAborted(prepare(agentId, paseo, signal, language), signal);
+  ): Promise<{ recap: Extract<RecapSummarizeState, { state: "done" }>; expected: ExpectedSource }> {
+    const { expected, context, projectId, provider, model, restrictions, thinkingOptionId, files, prompt, fallbackTitle } =
+      await untilAborted(prepare(target, paseo, signal, language), signal);
 
     // Use a neutral background workspace so project instructions do not bloat the helper.
     await mkdir(deps.helperDirectory, { recursive: true });
@@ -546,7 +591,7 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
         labels: { "smem-auto": "off", [RECAP_HELPER_LABEL]: RECAP_HELPER_PURPOSE },
       }), signal, (late) => cleanUp(workspace, late));
       // The user may have changed settings or moved the conversation while the helper was created.
-      await untilAborted(confirmSource(agentId, paseo, { context, provider, model }), signal);
+      await untilAborted(confirmSource(target, paseo, expected), signal);
       signal.throwIfAborted();
 
       const result = await untilAborted(runRestrictedHelper(helper, prompt, timeoutMs), signal);
@@ -560,20 +605,66 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
     const cleanupError = await cleanUp(workspace, helper);
     if (!recap) throw new Error([errorText(failure), cleanupError].filter(Boolean).join(" "));
 
-    return { state: "done", title: recap.title, summary: recap.summary, files, provider, model, cleanupError };
+    return { recap: { state: "done", title: recap.title, summary: recap.summary, files, provider, model, cleanupError }, expected };
   }
 
   async function run(agentId: string, job: RecapJob, paseo: Paseo, language?: "ko" | "en") {
     const signal = Signals.any([job.controller.signal, Signals.timeout(timeoutMs)]);
     try {
-      job.state = await summarize(agentId, paseo, signal, language);
+      job.state = (await summarize({ agentId }, paseo, signal, language)).recap;
     } catch (error) {
       job.state = { state: "error", error: errorText(error) };
     }
     setTimeout(() => { if (jobs.get(agentId) === job) jobs.delete(agentId); }, deps.resultTtlMs ?? RESULT_TTL_MS).unref();
   }
 
+  async function recapArchived(job: ArchivedRecapJob, canceled: JobSignal) {
+    try {
+      const { recap, expected } = await summarize(job, job.paseo, Signals.any([canceled, Signals.timeout(timeoutMs)]));
+      // The recap is complete, so slow cleanup must not discard it. Only a cancel still stops the save.
+      const latest = await untilAborted(confirmSource(job, job.paseo, expected), canceled);
+      job.save(latest, recap, expected.lastUserAt);
+    } catch (error) {
+      job.skipped(errorText(error));
+    }
+  }
+
+  // Runs one automatic recap at a time and waits for a free slot instead of failing.
+  async function drainArchived() {
+    if (draining) return;
+    draining = true;
+    try {
+      while (archived.length) {
+        if (active.size >= MAX_RUNNING_JOBS) {
+          await Promise.race(active);
+          continue;
+        }
+        archivedController = new AbortController();
+        const running = recapArchived(archived[0]!, archivedController.signal as JobSignal).finally(() => { active.delete(running); });
+        active.add(running);
+        await running;
+        archivedController = undefined;
+        archived.shift();
+      }
+    } finally { draining = false; }
+  }
+
+  function cancelArchived(reason = "Automatic recaps were stopped.") {
+    archived.splice(archivedController ? 1 : 0);
+    archivedController?.abort(new Error(reason));
+  }
+
   return {
+    enqueueArchived(job: ArchivedRecapJob) {
+      if (disposed || archived.some(({ agentId, archivedAt }) => agentId === job.agentId && archivedAt === job.archivedAt)) return;
+      if (archived.length >= MAX_ARCHIVED_QUEUE) {
+        job.skipped("Too many archived conversations are waiting for a recap.");
+        return;
+      }
+      archived.push(job);
+      void drainArchived();
+    },
+    cancelArchived,
     request(input: RecapSummarizeInput, paseo: Paseo): RecapSummarizeState {
       const { agentId } = input;
       const existing = jobs.get(agentId);
@@ -600,6 +691,8 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       for (const { controller } of jobs.values()) controller.abort(new Error("Recap settings changed. Generate the recap again."));
     },
     async dispose() {
+      disposed = true;
+      cancelArchived();
       for (const { controller } of jobs.values()) controller.abort();
       jobs.clear();
       let timer: ReturnType<typeof setTimeout> | undefined;

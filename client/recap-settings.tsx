@@ -1,4 +1,4 @@
-import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { z } from "zod";
@@ -8,6 +8,7 @@ import {
 } from "../shared/recaps.ts";
 import { ActionButton, Badge, Banner, Field, font, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import type { Language } from "./memory.tsx";
+import { OptionPicker } from "./option-picker.tsx";
 
 type SearchResult = z.output<typeof recapSearch.output>;
 type ModelCatalog = z.output<typeof recapModels.output>;
@@ -17,6 +18,8 @@ const ko = {
   settingsTitle: "작업 요약 (Opt-in)",
   enabledTitle: "작업 요약 사용",
   enabledHint: "대화창 위에 ‘요약 후 보관’ 버튼과 /recap 명령을 표시하고, 필요할 때 과거 맥락을 찾는 memory_recap_lookup 도구를 연결합니다. 기존 장기기억과 분리되며 새 대화 시작 시 자동 주입되지 않습니다.",
+  autoTitle: "아카이브 시 자동 요약",
+  autoHint: "대화를 보관(아카이브)하면 백그라운드에서 AI 요약을 만들어 저장합니다. 보관할 때마다 구독제 CLI 사용량이 소모되며, 대화 내용이 요약을 위해 선택한 CLI로 전송됩니다. 프로젝트에 속한 대화만 지원합니다.",
   retentionTitle: "자동 보관 기간",
   retentionHint: "오래된 작업 맥락이 쌓이지 않도록 기간이 지난 요약은 조회에서 숨기고 다음 저장 때 삭제합니다.",
   days: (n: number) => `${n}일`,
@@ -30,6 +33,14 @@ const ko = {
   thinkingLabel: "Thinking 단계",
   loadingModels: "사용 가능한 CLI 모델 목록을 불러오는 중입니다…",
   noProviders: "활성화된 CLI provider가 없습니다.",
+  catalogError: (detail: string) => `CLI 모델 목록을 불러오지 못했습니다: ${detail}`,
+  refreshError: (detail: string) => `CLI 모델 목록을 새로 고치지 못해 기존 목록을 표시합니다: ${detail}`,
+  refreshDeclined: "Paseo가 새로고침 요청을 처리하지 않았습니다.",
+  missingModel: "현재 목록에 없는 모델입니다. 목록에서 다시 선택해 주세요.",
+  missingThinking: "현재 목록에 없는 Thinking 단계입니다. 목록에서 다시 선택해 주세요.",
+  defaultThinking: "기본값",
+  unsupportedHint: "도구 권한을 제한할 수 없어 AI 요약에 사용할 수 없습니다.",
+  picker: { placeholder: "선택해 주세요", search: "이름 또는 ID 검색", noMatch: "검색 결과가 없습니다.", close: "닫기" },
   unsupported: "(미지원)",
   unsupportedSelected: "선택한 provider는 도구 권한을 제한할 수 없어 AI 요약에 사용할 수 없습니다. 다른 provider를 선택해 주세요.",
   noModels: "선택한 provider에서 사용 가능한 모델이 없습니다.",
@@ -63,6 +74,8 @@ const en: typeof ko = {
   settingsTitle: "Session recaps (Opt-in)",
   enabledTitle: "Enable session recaps",
   enabledHint: "Shows Recap & Archive above the composer, enables /recap, and attaches memory_recap_lookup for on-demand context lookup. Stored separately from standing memories and never injected at startup.",
+  autoTitle: "Recap automatically on archive",
+  autoHint: "Creates and saves an AI recap in the background when you archive a conversation. Each archive uses your CLI subscription quota and sends the conversation to the selected CLI for summarizing. Only conversations that belong to a project are supported.",
   retentionTitle: "Retention period",
   retentionHint: "Older session recaps are hidden from lookup and deleted on the next save so stale context does not accumulate.",
   days: (n) => `${n}d`,
@@ -76,6 +89,14 @@ const en: typeof ko = {
   thinkingLabel: "Thinking level",
   loadingModels: "Loading available CLI models…",
   noProviders: "No enabled CLI providers were found.",
+  catalogError: (detail) => `Could not load CLI models: ${detail}`,
+  refreshError: (detail) => `Could not refresh CLI models. Showing the existing list: ${detail}`,
+  refreshDeclined: "Paseo did not accept the refresh request.",
+  missingModel: "This model is not in the current list. Choose one from the list again.",
+  missingThinking: "This thinking level is not in the current list. Choose one from the list again.",
+  defaultThinking: "Default",
+  unsupportedHint: "Tool permissions cannot be restricted, so AI recaps cannot use it.",
+  picker: { placeholder: "Select an option", search: "Search name or ID", noMatch: "No matching options.", close: "Close" },
   unsupported: "(unsupported)",
   unsupportedSelected: "The selected provider cannot run with restricted tool permissions, so AI recaps cannot use it. Choose another provider.",
   noModels: "No selectable models were returned for this provider.",
@@ -114,6 +135,7 @@ type Props = Pick<PluginHostProps, "theme"> & {
 };
 
 export function RecapSettingsSection({ theme, compact, language, connected, projectNames, workspaceNames }: Props) {
+  const paseo = usePaseo();
   const rpcSettings = useRpc(recapSettings);
   const rpcModels = useRpc(recapModels);
   const rpcSearch = useRpc(recapSearch);
@@ -124,6 +146,7 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
   const [configError, setConfigError] = useState<string>();
   const [savingConfig, setSavingConfig] = useState(false);
   const [catalog, setCatalog] = useState<ModelCatalog>();
+  const [catalogError, setCatalogError] = useState<{ source: "catalogError" | "refreshError"; detail?: string }>();
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [scope, setScope] = useState<ScopeFilter>("all");
   const [query, setQuery] = useState("");
@@ -149,15 +172,25 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
     return () => { active = false; };
   }, [rpcSettings, t.loadError]);
 
-  useEffect(() => {
-    if (!config?.customModel) return;
+  const loadCatalog = useCallback(async (provider: string, refresh?: () => Promise<{ acknowledged: boolean }>) => {
     const current = ++catalogRequestId.current;
+    let next: ModelCatalog | undefined;
+    let error: typeof catalogError;
     setLoadingCatalog(true);
-    void rpcModels({ provider: config.provider }).then(
-      (loaded) => { if (current === catalogRequestId.current) { setCatalog(loaded); setLoadingCatalog(false); } },
-      () => { if (current === catalogRequestId.current) { setCatalog(undefined); setLoadingCatalog(false); } },
-    );
-  }, [config?.customModel, config?.provider, rpcModels]);
+    try {
+      if ((await refresh?.())?.acknowledged === false) error = { source: "refreshError" };
+    } catch (e) { error = { source: "refreshError", detail: String(e) }; }
+    if (current !== catalogRequestId.current) return;
+    try { next = await rpcModels({ provider }); } catch (e) { error = { source: "catalogError", detail: String(e) }; }
+    if (current !== catalogRequestId.current) return;
+    setCatalog(next);
+    setCatalogError(error);
+    setLoadingCatalog(false);
+  }, [rpcModels]);
+
+  useEffect(() => {
+    if (config?.customModel) void loadCatalog(config.provider);
+  }, [config?.customModel, config?.provider, loadCatalog]);
 
   const refreshList = useCallback(async (nextScope: ScopeFilter, nextQuery: string) => {
     if (!connected) { setResult(undefined); return; }
@@ -226,12 +259,19 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
   }
 
   const selectedModel = catalog?.models.find((item) => item.id === config?.model);
+  const listed = !loadingCatalog && catalog && !catalog.error;
+  const missingModel = Boolean(listed && config?.provider && config.model && !selectedModel);
+  const missingThinking = Boolean(listed && selectedModel && config?.thinkingOptionId &&
+    !selectedModel.thinkingOptions.some((item) => item.id === config.thinkingOptionId));
 
   return <>
     <Section theme={theme} title={t.settingsTitle}>
       {!config ? <SettingRow theme={theme} compact={compact} description={t.loading} /> : <>
         <SwitchRow theme={theme} compact={compact} title={t.enabledTitle} description={t.enabledHint}
           value={config.enabled} disabled={savingConfig} onToggle={() => void updateConfig({ enabled: !config.enabled })} />
+        <SwitchRow theme={theme} compact={compact} title={t.autoTitle} description={t.autoHint}
+          value={config.autoOnArchive} disabled={savingConfig || !config.enabled}
+          onToggle={() => void updateConfig({ autoOnArchive: !config.autoOnArchive })} />
         <SettingRow theme={theme} compact={compact} title={t.retentionTitle} description={t.retentionHint}
           control={<Segmented<`${RecapRetentionDays}`> theme={theme} value={`${config.retentionDays}`} disabled={savingConfig}
             options={([30, 60, 90] as const).map((days) => ({ value: `${days}` as `${RecapRetentionDays}`, label: t.days(days) }))}
@@ -239,7 +279,9 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
       </>}
       {configError && <SettingRow theme={theme} compact={compact}><Banner theme={theme} tone="danger" text={configError} /></SettingRow>}
     </Section>
-    {config && <Section theme={theme} title={t.cliTitle}>
+    {config && <Section theme={theme} title={t.cliTitle}
+      trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.refresh} disabled={loadingCatalog || !config.customModel}
+        onPress={() => void loadCatalog(config.provider, () => paseo.providers.refresh(config.provider ? { providers: [config.provider] } : undefined))} />}>
       <SwitchRow theme={theme} compact={compact} title={t.customModelTitle} description={t.customModelHint}
         value={config.customModel} disabled={savingConfig || !config.enabled}
         onToggle={() => void updateConfig({ customModel: !config.customModel })} />
@@ -248,33 +290,40 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
         onToggle={() => void updateConfig({ disableThinking: !config.disableThinking })} />
       {config.customModel && <>
         <SettingRow theme={theme} compact={compact} title={t.providerLabel}>
-          {loadingCatalog && !catalog ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.loadingModels}</Text>
-            : !catalog?.providers.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.noProviders}</Text>
-            : <Row>{catalog.providers.map((providerId) => {
-              const unsupported = catalog.unsupportedProviders.includes(providerId);
-              const label = catalog.providerLabels[providerId] || providerId;
-              return <ActionButton key={providerId} theme={theme} size="sm"
-                label={unsupported ? `${label} ${t.unsupported}` : label}
-                selected={config.provider === providerId} disabled={savingConfig || !config.enabled || unsupported}
-                onPress={() => void updateConfig({ provider: providerId, model: "", thinkingOptionId: "" })} />;
-            })}</Row>}
+          {(config.provider || Boolean(catalog?.providers.length)) && <OptionPicker theme={theme} title={t.providerLabel} labels={t.picker}
+            value={config.provider} disabled={savingConfig || !config.enabled || !catalog?.providers.length}
+            options={(catalog?.providers ?? []).map((providerId) => {
+              const unsupported = catalog?.unsupportedProviders.includes(providerId);
+              const label = catalog?.providerLabels[providerId] || providerId;
+              return {
+                value: providerId, provider: providerId, label: unsupported ? `${label} ${t.unsupported}` : label,
+                description: unsupported ? t.unsupportedHint : undefined, disabled: unsupported,
+              };
+            })}
+            onSelect={(provider) => void updateConfig({ provider, model: "", thinkingOptionId: "" })} />}
+          {loadingCatalog ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.loadingModels}</Text>
+            : catalogError ? <Banner theme={theme} tone="danger" text={t[catalogError.source](catalogError.detail ?? t.refreshDeclined)} /> : undefined}
+          {!loadingCatalog && catalog?.providers.length === 0 && <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.noProviders}</Text>}
           {catalog?.unsupportedProviders.includes(config.provider) && <Banner theme={theme} tone="warning" text={t.unsupportedSelected} />}
         </SettingRow>
         {config.provider ? <SettingRow theme={theme} compact={compact} title={t.modelLabel}>
-          {loadingCatalog ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.loadingModels}</Text>
-            : catalog?.error ? <Banner theme={theme} tone="warning" text={catalog.error} />
-            : !catalog?.models.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.noModels}</Text>
-            : <Row>{catalog.models.map((item) => <ActionButton key={item.id} theme={theme} size="sm"
-              label={item.label || item.id}
-              selected={config.model === item.id} disabled={savingConfig || !config.enabled}
-              onPress={() => void updateConfig({ model: item.id, thinkingOptionId: item.defaultThinkingOptionId ?? "" })} />)}</Row>}
+          <OptionPicker theme={theme} title={t.modelLabel} labels={t.picker}
+            value={config.model} disabled={savingConfig || !config.enabled || loadingCatalog || !catalog?.models.length}
+            options={(catalog?.models ?? []).map((item) => ({ value: item.id, label: item.label, description: item.label === item.id ? undefined : item.id }))}
+            onSelect={(model) => void updateConfig({
+              model, thinkingOptionId: catalog?.models.find((item) => item.id === model)?.defaultThinkingOptionId ?? "",
+            })} />
+          {!loadingCatalog && catalog?.error && <Banner theme={theme} tone="warning" text={catalog.error} />}
+          {listed && catalog.models.length === 0 && <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t.noModels}</Text>}
+          {missingModel && <Banner theme={theme} tone="warning" text={t.missingModel} />}
         </SettingRow> : undefined}
-        {!config.disableThinking && selectedModel && selectedModel.thinkingOptions.length > 0 && <SettingRow theme={theme} compact={compact} title={t.thinkingLabel}>
-          <Row>{selectedModel.thinkingOptions.map((opt) => <ActionButton key={opt.id} theme={theme} size="sm"
-            label={opt.label}
-            selected={config.thinkingOptionId === opt.id} disabled={savingConfig || !config.enabled}
-            onPress={() => void updateConfig({ thinkingOptionId: opt.id })} />)}</Row>
-        </SettingRow>}
+        {!config.disableThinking && config.model ? <SettingRow theme={theme} compact={compact} title={t.thinkingLabel}>
+          <OptionPicker theme={theme} title={t.thinkingLabel} labels={t.picker}
+            value={config.thinkingOptionId} disabled={savingConfig || !config.enabled || loadingCatalog}
+            options={[{ value: "", label: t.defaultThinking }, ...(selectedModel?.thinkingOptions ?? []).map((item) => ({ value: item.id, label: item.label }))]}
+            onSelect={(thinkingOptionId) => void updateConfig({ thinkingOptionId })} />
+          {missingThinking && <Banner theme={theme} tone="warning" text={t.missingThinking} />}
+        </SettingRow> : undefined}
       </>}
     </Section>}
     {!connected ? <Banner theme={theme} tone="warning" text={t.connect} /> : <Section theme={theme} title={t.listTitle}

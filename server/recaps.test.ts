@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,10 +10,12 @@ import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/
 import type { z, ZodType } from "zod";
 import { contributeMemory } from "../index.server.ts";
 import {
-  defaultRecapSettings, RECAP_REQUEST_PREFIX, recapDelete, recapDraft, recapSave, recapSavedItem,
+  defaultRecapSettings, RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE, RECAP_REQUEST_PREFIX, recapDelete, recapDraft, recapSave, recapSavedItem,
   recapSearch, recapSettings, recapSummarize, type RecapSettings,
 } from "../shared/recaps.ts";
-import { redactRecapText, safeRecapText } from "./recaps.ts";
+import { MemoryService } from "./memory.ts";
+import { MAX_TIMELINE_PAGES, recapHelperDirectory } from "./recap-helper.ts";
+import { redactRecapText, registerRecaps, safeRecapText } from "./recaps.ts";
 
 const day = 86_400_000;
 
@@ -29,7 +31,8 @@ function setup(t: TestContext) {
     handle: (contract: { name: string }, fn: (...args: any[]) => any) => { handlers[contract.name] = fn; },
   } as unknown as PluginServerContext;
   const cleanup = contributeMemory(server, configPath, () => clock);
-  t.after(async () => { await cleanup?.(); rmSync(dir, { recursive: true, force: true }); });
+  const cleanups = [async () => { await cleanup?.(); }];
+  t.after(async () => { for (const clean of cleanups) await clean(); rmSync(dir, { recursive: true, force: true }); });
   handlers["memory.database"]!({ path: databasePath });
 
   const projectRoot = join(dir, "repo");
@@ -117,12 +120,390 @@ function setup(t: TestContext) {
     try { return db.prepare("SELECT id, host_id, title, summary, files FROM session_recaps ORDER BY rowid").all(); } finally { db.close(); }
   }
   return {
-    dir, configPath, databasePath, handlers, hooks, agent, workspace, page, handle, paseo, environment,
+    dir, configPath, databasePath, handlers, hooks, server, cleanups, now: () => clock, agent, workspace, page, handle, paseo, environment,
     notices, entry, open, advanceDays, call, target, tool, setUser, rows, host, children, childQueries,
     get archivedCount() { return archivedCount; },
     set failArchive(value: boolean) { failArchive = value; },
   };
 }
+
+type ArchivedAgent = {
+  archivedAt?: string | null; lastUserMessageAt?: string; provider?: string; internal?: boolean; labels?: Record<string, string>;
+  project?: { projectKey: string; workspaceName: string } | null; entries?: ReturnType<typeof setup>["page"]["entries"];
+};
+
+// Registers recaps again with a fake helper cleanup, because contributeMemory would run the real CLI.
+async function archiveSetup(t: TestContext) {
+  const f = setup(t);
+  const log = { refreshed: 0, helpers: 0, deleted: [] as string[], warnings: [] as string[] };
+  t.mock.method(console, "warn", (message: string) => { log.warnings.push(message); });
+  t.mock.method(console, "info", () => {});
+  const memory = new MemoryService();
+  memory.configure(f.databasePath);
+  const recaps = registerRecaps(f.server, () => memory.database(), f.configPath, f.now, async (id) => { log.deleted.push(id); });
+  f.cleanups.unshift(async () => { await recaps.dispose(); memory.close(); });
+  const at = (minutes: number) => new Date(f.now() + minutes * 60_000).toISOString();
+  const state = {
+    workspaceActive: false,
+    archivedAt: at(1),
+    agents: {} as Record<string, ArchivedAgent>,
+    beforeRefresh: async () => {},
+    paging: (_options: { direction: string; projection: string }): object => ({}),
+    run: async (): Promise<object> => ({ status: "idle", lastMessage: '{"title":"인증 만료 처리","summary":"만료 검사를 추가함"}' }),
+  };
+  f.agent.activeTurn = null;
+  Object.assign(f.agent, { model: "haiku", provider: "claude", createdAt: at(-60), lastUserMessageAt: at(-1), archivedAt: state.archivedAt });
+  const { refetch } = f.handle.timeline;
+  const modes = [{ id: "plan", colorTier: "planning" }];
+  Object.assign(f.paseo.agents, {
+    ref: (id: string) => ({
+      ...f.handle, id,
+      refresh: async () => {
+        log.refreshed++;
+        await state.beforeRefresh();
+        const { project = { projectKey: "project-a", workspaceName: "repo" }, entries: _entries, ...changes } = state.agents[id] ?? {};
+        return { agent: { ...f.agent, id, ...changes }, project };
+      },
+      timeline: {
+        ...f.handle.timeline,
+        refetch: async (options: { direction: string; projection: string }) =>
+          ({ ...await refetch(), entries: state.agents[id]?.entries ?? f.page.entries, ...state.paging(options) }),
+      },
+    }),
+  });
+  Object.assign(f.paseo, {
+    workspaces: {
+      ref: () => ({ refresh: async () => state.workspaceActive ? f.workspace : null }),
+      create: async () => ({
+        id: "ws-helper",
+        archive: async () => ({ archivedAt: at(2), error: null }),
+        agents: { create: async () => ({ id: `helper-${++log.helpers}`, run: () => state.run() }) },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({ entries: ["claude", "goose"].map((provider) => ({ provider, enabled: true, status: "ready", modes })) }),
+      listModels: async () => ({ models: [{ id: "haiku", label: "Haiku" }] }),
+    },
+  });
+  const archive = (overrides: object = {}, archivedAt = state.archivedAt): Promise<void> => f.hooks["agent.archive.after"]!({
+    agent: { id: f.agent.id, workspaceId: "workspace-a", parentAgentId: null, provider: "claude", cwd: f.agent.cwd, title: null, background: false, metadata: {}, ...overrides },
+    archivedAt,
+  }, f.environment);
+  async function until(check: () => boolean) {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(check(), JSON.stringify(log));
+  }
+  await f.call(recapSettings, { enabled: true, autoOnArchive: true });
+  return { ...f, log, memory, recaps, state, at, archive, until };
+}
+
+const never = () => new Promise<object>(() => {});
+
+test("an archived project conversation is recapped without its workspace and without a chat notice", async (t) => {
+  const f = await archiveSetup(t);
+  await f.archive();
+  await f.until(() => f.rows().length === 1);
+  const { recaps } = await f.call(recapSearch, { query: "" });
+  assert.deepEqual(recaps.map(({ title, scope, origin, agentId, files }) => ({ title, scope, origin, agentId, files })),
+    [{ title: "인증 만료 처리", scope: { kind: "project", id: "project-a" }, origin: "agent", agentId: f.agent.id, files: ["server/auth.ts"] }]);
+  assert.equal(f.notices.length, 0);
+  assert.deepEqual(f.log.deleted, ["helper-1"]);
+  assert.deepEqual(f.log.warnings, []);
+});
+
+test("archiving does nothing unless both recaps and the automatic option are on", async (t) => {
+  const f = await archiveSetup(t);
+  for (const change of [{ enabled: false, autoOnArchive: true }, { enabled: true, autoOnArchive: false }]) {
+    await f.call(recapSettings, change);
+    await f.archive();
+  }
+  assert.equal(f.log.refreshed, 0);
+  assert.equal(f.rows().length, 0);
+});
+
+test("helpers, children and other excluded conversations are never recapped on archive", async (t) => {
+  const f = await archiveSetup(t);
+  const helperDirectory = recapHelperDirectory(f.configPath);
+  for (const payload of [{ background: true }, { parentAgentId: "parent-1" }, { workspaceId: null }, { cwd: helperDirectory },
+    ...(process.platform === "win32" ? [{ cwd: helperDirectory.toUpperCase() }] : [])]) await f.archive(payload);
+  assert.equal(f.log.refreshed, 0);
+
+  const excluded: ArchivedAgent[] = [{ internal: true }, { labels: { "smem-auto": "off" } }, { labels: { "paseo.schedule-id": "s" } },
+    { labels: { "paseo.schedule-run": "r" } }, { labels: { [RECAP_HELPER_LABEL]: RECAP_HELPER_PURPOSE } }];
+  for (const [index, change] of excluded.entries()) {
+    f.state.agents[`excluded-${index}`] = change;
+    await f.archive({ id: `excluded-${index}` });
+  }
+  await f.until(() => f.log.warnings.length === excluded.length);
+  assert.equal(f.log.helpers, 0);
+  assert.equal(f.rows().length, 0);
+});
+
+test("saving and archiving by hand keeps one row when the archive event arrives first", async (t) => {
+  const f = await archiveSetup(t);
+  f.state.workspaceActive = true;
+  f.handle.archive = async () => {
+    f.state.workspaceActive = false;
+    await f.archive();
+    await f.until(() => f.log.warnings.length === 1);
+    return { archivedAt: f.state.archivedAt };
+  };
+  const result = await f.call(recapSave, { ...await f.target(), title: "직접 저장", summary: "저장 후 보관함", archive: true });
+  assert.equal(result.status, "saved_and_archived");
+  assert.match(f.log.warnings[0]!, /already saved/);
+  assert.deepEqual(f.rows().map(({ title }) => title), ["직접 저장"]);
+  assert.equal(f.log.helpers, 0);
+});
+
+test("a recap saved after the last user message is not repeated until the user writes again", async (t) => {
+  for (const save of ["only", "slash"] as const) {
+    const f = await archiveSetup(t);
+    const { entries } = f.page;
+    f.state.workspaceActive = true;
+    if (save === "only") {
+      assert.equal((await f.call(recapSave, { ...await f.target(), title: "먼저 저장", summary: "요약만 저장함" })).status, "saved");
+    } else {
+      f.agent.provider = "antigravity";
+      f.setUser("작업 맥락을 정리해 저장해 주세요.", "turn-1", `${RECAP_REQUEST_PREFIX}1-abc`);
+      assert.equal((await f.tool("memory_recap_save", { title: "먼저 저장", summary: "슬래시 명령으로 저장함" })).status, "saved");
+      Object.assign(f.agent, { provider: "claude", activeTurn: null });
+      f.page.entries = entries;
+    }
+    f.state.workspaceActive = false;
+    await f.archive();
+    await f.until(() => f.log.warnings.length === 1);
+    assert.match(f.log.warnings[0]!, /already saved/);
+    assert.equal(f.rows().length, 1);
+
+    f.advanceDays(1);
+    const archivedAt = f.at(1);
+    Object.assign(f.agent, { lastUserMessageAt: f.at(0), archivedAt });
+    await f.archive({}, archivedAt);
+    await f.until(() => f.rows().length === 2);
+    assert.deepEqual(f.rows().map(({ title }) => title), ["먼저 저장", "인증 만료 처리"]);
+  }
+});
+
+test("a restored or re-archived conversation is not saved for an older archive event", async (t) => {
+  const f = await archiveSetup(t);
+  for (const archivedAt of [null, f.at(5)]) {
+    const before = f.log.warnings.length;
+    Object.assign(f.agent, { archivedAt });
+    await f.archive();
+    await f.until(() => f.log.warnings.length === before + 1);
+    assert.equal(f.log.helpers, 0);
+  }
+  Object.assign(f.agent, { archivedAt: f.state.archivedAt });
+  const { run } = f.state;
+  f.state.run = async () => { Object.assign(f.agent, { archivedAt: null }); return run(); };
+  await f.archive();
+  await f.until(() => f.log.warnings.length === 3);
+  assert.deepEqual(f.log.deleted, ["helper-1"]);
+  assert.equal(f.rows().length, 0);
+});
+
+test("turning the option off, changing the database, or disposing during a run saves nothing and cleans up", async (t) => {
+  for (const [name, change] of [
+    ["off", (f) => f.call(recapSettings, { autoOnArchive: false })],
+    ["database", async (f) => { f.memory.configure(join(f.dir, "other.sqlite")); }],
+    ["dispose", async (f) => { const stopped = f.recaps.dispose(); f.memory.close(); await stopped; }],
+  ] as [string, (f: Awaited<ReturnType<typeof archiveSetup>>) => Promise<unknown>][]) {
+    const f = await archiveSetup(t);
+    const { run } = f.state;
+    let release = () => {};
+    f.state.run = name === "database" ? async () => { await new Promise<void>((resolve) => { release = resolve; }); return run(); } : never;
+    await f.archive();
+    await f.archive({ id: "agent-next" });
+    await f.until(() => f.log.helpers === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await change(f);
+    release();
+    // Only a changed database lets the queue go on, and its next job is refused as well.
+    await f.until(() => f.log.warnings.length === (name === "database" ? 2 : 1));
+    assert.deepEqual(f.log.deleted, ["helper-1"], name);
+    assert.equal(f.rows().length, 0, name);
+    assert.equal(f.memory.database()?.db.prepare("SELECT count(*) AS n FROM session_recaps").get()?.n ?? 0, 0, name);
+    if (name !== "dispose") continue;
+    const { refreshed } = f.log;
+    await f.archive({ id: "agent-late" });
+    assert.equal(f.log.refreshed, refreshed);
+    assert.equal(f.log.helpers, 1);
+  }
+});
+
+test("changing the model settings stops the running and waiting automatic recaps, but the retention period does not", async (t) => {
+  for (const change of [{ customModel: true }, { provider: "codex" }, { model: "other" }, { disableThinking: false }, { thinkingOptionId: "low" }]) {
+    const f = await archiveSetup(t);
+    f.state.run = never;
+    await f.archive();
+    await f.archive({ id: "agent-next" });
+    await f.until(() => f.log.helpers === 1);
+    await f.call(recapSettings, change);
+    await f.until(() => f.log.warnings.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(f.log.warnings.length, 1, JSON.stringify(change));
+    assert.match(f.log.warnings[0]!, /model settings changed/);
+    assert.deepEqual(f.log.deleted, ["helper-1"]);
+    assert.equal(f.log.helpers, 1);
+    assert.equal(f.rows().length, 0);
+  }
+  const f = await archiveSetup(t);
+  const { run } = f.state;
+  let release = () => {};
+  f.state.run = async () => { await new Promise<void>((resolve) => { release = resolve; }); return run(); };
+  await f.archive();
+  await f.archive({ id: "agent-next" });
+  await f.until(() => f.log.helpers === 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await f.call(recapSettings, { retentionDays: 90 });
+  f.state.run = run;
+  release();
+  await f.until(() => f.rows().length === 2);
+  assert.deepEqual(f.log.warnings, []);
+});
+
+test("a conversation that leaves its project after the recap is generated is skipped and the queue goes on", async (t) => {
+  const f = await archiveSetup(t);
+  const { run } = f.state;
+  const moves: [string, ArchivedAgent["project"]][] = [["removed", null], ["moved", { projectKey: "project-b", workspaceName: "repo" }]];
+  f.state.run = async () => {
+    const [id, project] = moves.shift() ?? [];
+    if (id) f.state.agents[id] = { project };
+    return run();
+  };
+  for (const id of ["removed", "moved", "last"]) await f.archive({ id });
+  await f.until(() => f.rows().length === 1);
+  assert.equal(f.log.warnings.length, 2);
+  for (const warning of f.log.warnings) assert.match(warning, /moved to another workspace/);
+  assert.equal(f.log.helpers, 3);
+  assert.equal((await f.call(recapSearch, { query: "" })).recaps[0]?.agentId, "last");
+});
+
+test("canceling during the last check before saving stores nothing, and later archives still run", async (t) => {
+  const f = await archiveSetup(t);
+  const { run, beforeRefresh } = f.state;
+  let release: (() => void) | undefined;
+  f.state.run = async () => {
+    f.state.beforeRefresh = () => new Promise<void>((resolve) => { release = resolve; });
+    return run();
+  };
+  await f.archive();
+  await f.until(() => Boolean(release));
+  assert.deepEqual(f.log.deleted, ["helper-1"]);
+  await f.call(recapSettings, { autoOnArchive: false });
+  await f.until(() => f.log.warnings.length === 1);
+  Object.assign(f.state, { run, beforeRefresh });
+  await f.call(recapSettings, { autoOnArchive: true });
+  release!();
+  await f.archive({ id: "agent-next" });
+  await f.until(() => f.rows().length === 1);
+  assert.equal((await f.call(recapSearch, { query: "" })).recaps[0]?.agentId, "agent-next");
+  assert.equal(f.log.warnings.length, 1);
+});
+
+test("the duplicate check includes the same millisecond", async (t) => {
+  const f = await archiveSetup(t);
+  f.state.workspaceActive = true;
+  assert.equal((await f.call(recapSave, { ...await f.target(), title: "먼저 저장", summary: "요약만 저장함" })).status, "saved");
+  f.state.workspaceActive = false;
+  Object.assign(f.agent, { lastUserMessageAt: f.at(0) });
+  await f.archive();
+  await f.until(() => f.log.warnings.length === 1);
+  assert.match(f.log.warnings[0]!, /already saved/);
+  assert.equal(f.rows().length, 1);
+});
+
+test("the timeline decides about duplicates when the agent has no readable last message time", async (t) => {
+  for (const lastUserMessageAt of ["not a time", null]) {
+    const f = await archiveSetup(t);
+    f.state.workspaceActive = true;
+    assert.equal((await f.call(recapSave, { ...await f.target(), title: "먼저 저장", summary: "요약만 저장함" })).status, "saved");
+    f.state.workspaceActive = false;
+    Object.assign(f.agent, { lastUserMessageAt });
+    const [user] = f.page.entries;
+    for (const minutes of [-1, 0]) {
+      const before = f.log.warnings.length;
+      Object.assign(user!, { timestamp: f.at(minutes) });
+      await f.archive();
+      await f.until(() => f.log.warnings.length === before + 1);
+      assert.match(f.log.warnings[before]!, /already saved/);
+    }
+    assert.equal(f.log.helpers, 0);
+    assert.equal(f.rows().length, 1);
+
+    // A newer message counts even when it has no text, such as an image.
+    const newer = f.entry({ type: "user_message", text: "", clientMessageId: "c2" }, 5);
+    f.page.entries = [...f.page.entries, Object.assign(newer, { timestamp: f.at(1) })];
+    await f.archive();
+    await f.until(() => f.rows().length === 2);
+    assert.equal(f.log.helpers, 1);
+    assert.equal(f.log.warnings.length, 2);
+  }
+});
+
+test("the creation time is used only when neither the agent nor the timeline has a user message", async (t) => {
+  for (const [lastUserMessageAt, noUserMessage, rows, reason] of [
+    [null, false, 2], ["", false, 2], ["not a time", false, 2],
+    [null, true, 1, /already saved/], ["", true, 1, /no completed exchange/],
+  ] as [string | null, boolean, number, RegExp?][]) {
+    const f = await archiveSetup(t);
+    f.state.workspaceActive = true;
+    assert.equal((await f.call(recapSave, { ...await f.target(), title: "먼저 저장", summary: "요약만 저장함" })).status, "saved");
+    f.state.workspaceActive = false;
+    Object.assign(f.agent, { lastUserMessageAt });
+    if (noUserMessage) f.page.entries = f.page.entries.slice(1);
+    await f.archive();
+    await f.until(() => f.log.warnings.length + f.rows().length === 2);
+    assert.equal(f.rows().length, rows, JSON.stringify([lastUserMessageAt, noUserMessage]));
+    assert.equal(f.log.helpers, rows - 1);
+    if (reason) assert.match(f.log.warnings[0]!, reason);
+  }
+});
+
+test("a turn too long to reach its user message is not treated as a duplicate", async (t) => {
+  const f = await archiveSetup(t);
+  f.state.workspaceActive = true;
+  assert.equal((await f.call(recapSave, { ...await f.target(), title: "먼저 저장", summary: "요약만 저장함" })).status, "saved");
+  f.state.workspaceActive = false;
+  Object.assign(f.agent, { lastUserMessageAt: null });
+  // Only the first request is found, and it is older than the saved recap.
+  Object.assign(f.page.entries[0]!, { timestamp: f.at(-1) });
+  let seq = 1000;
+  f.state.paging = ({ direction, projection }) => projection === "projected" && direction !== "after"
+    ? { entries: [f.entry({ type: "assistant_message", text: "긴 작업을 진행 중입니다." }, --seq)], startCursor: { epoch: "epoch-1", seq }, hasOlder: true }
+    : {};
+  await f.archive();
+  await f.until(() => f.log.warnings.length + f.rows().length === 2);
+  assert.equal(1000 - seq, MAX_TIMELINE_PAGES);
+  assert.deepEqual(f.log.warnings, []);
+  assert.equal(f.rows().length, 2);
+});
+
+test("a refused automatic recap is logged and the next one in the queue still runs", async (t) => {
+  const f = await archiveSetup(t);
+  const { run } = f.state;
+  // Cutting the text at its limit drops the last digit, and the rest now looks like a resident registration number.
+  const unsafe = JSON.stringify({ title: "제목", summary: `${"가".repeat(1185)} 900101-12345678` });
+  f.state.run = async () => f.log.helpers === 1 ? { status: "idle", lastMessage: unsafe } : run();
+  Object.assign(f.state.agents, {
+    "no-project": { project: null }, unsupported: { provider: "goose" }, filtered: {}, unanswered: { entries: f.page.entries.slice(0, 1) }, last: {},
+  });
+  for (const id of Object.keys(f.state.agents)) await f.archive({ id });
+  await f.until(() => f.rows().length === 1);
+  for (const [index, reason] of [/belong to a project/, /restricted helper mode/, /sensitive text/, /no completed exchange/].entries()) {
+    assert.match(f.log.warnings[index]!, reason);
+  }
+  assert.equal(f.log.warnings.length, 4);
+  assert.equal((await f.call(recapSearch, { query: "" })).recaps[0]?.agentId, "last");
+  assert.deepEqual(f.log.deleted, ["helper-1", "helper-2"]);
+});
+
+test("settings saved before the automatic option existed keep their values and leave it off", async (t) => {
+  const f = setup(t);
+  const { autoOnArchive: _omitted, ...saved } = { ...defaultRecapSettings, enabled: true, retentionDays: 90 as const, provider: "claude", model: "haiku" };
+  writeFileSync(f.configPath, JSON.stringify({ ...JSON.parse(readFileSync(f.configPath, "utf8")), recaps: saved }));
+  assert.deepEqual(await f.call(recapSettings, {}), { ...saved, autoOnArchive: false });
+});
 
 test("session recaps are opt-in by default, isolated from standing memories, and never injected at startup", async (t) => {
   const f = setup(t);
@@ -165,7 +546,7 @@ test("session recaps are opt-in by default, isolated from standing memories, and
 test("reading settings never writes them, and a partial change keeps every other field", async (t) => {
   const f = setup(t);
   const custom: RecapSettings = {
-    enabled: true, retentionDays: 90, customModel: true, provider: "claude", model: "haiku", disableThinking: false, thinkingOptionId: "low",
+    enabled: true, autoOnArchive: true, retentionDays: 90, customModel: true, provider: "claude", model: "haiku", disableThinking: false, thinkingOptionId: "low",
   };
   assert.deepEqual(await f.call(recapSettings, custom), custom);
   const before = readFileSync(f.configPath, "utf8");

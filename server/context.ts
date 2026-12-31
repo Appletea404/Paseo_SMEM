@@ -14,6 +14,14 @@ export async function session(paseo: Paseo, agentId: string) {
   const context = contextSchema.parse({ agentId: handle.id, serverId: handle.address.serverId, workspaceId: handle.workspaceId, projectId: workspace.projectId ?? null, cwd: handle.cwd ?? null, workspaceName: workspace.name ?? null });
   return { handle, context, agent: snapshot.agent };
 }
+// The active workspace list no longer has an archived workspace, so the placement comes from the agent snapshot.
+export async function archivedSession(paseo: Paseo, agentId: string, archivedAt: string) {
+  const handle = paseo.agents.ref(agentId);
+  const snapshot = await handle.refresh();
+  if (!snapshot || !handle.workspaceId || snapshot.agent.archivedAt !== archivedAt) throw new Error("Archived agent is unavailable.");
+  const context = contextSchema.parse({ agentId: handle.id, serverId: handle.address.serverId, workspaceId: handle.workspaceId, projectId: snapshot.project?.projectKey ?? null, cwd: handle.cwd ?? snapshot.agent.cwd ?? null, workspaceName: snapshot.project?.workspaceName ?? null });
+  return { handle, context, agent: snapshot.agent };
+}
 export async function sources(handle: Awaited<ReturnType<typeof session>>["handle"]) {
   const page = await handle.timeline.refetch({ projection: "canonical", direction: "tail", limit: 100 });
   if (page.error) throw new Error(page.error);

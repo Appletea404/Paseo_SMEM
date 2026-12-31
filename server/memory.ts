@@ -732,7 +732,7 @@ export class MemoryService {
   database() {
     return this.db ? { db: this.db, generation: this.generation } : undefined;
   }
-  close() { this.db?.close(); }
+  close() { this.db?.close(); this.db = undefined; }
   private connected() {
     if (!this.db) throw new Error("Database path has not been configured.");
     return this.db;
