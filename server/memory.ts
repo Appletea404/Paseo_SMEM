@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import { candidateSchema, proposalSchema, type StyleOverlap } from "../shared/contracts.ts";
+import { candidateSchema, proposalSchema, type MemoryChangeResolution, type MemoryChangeView, type StyleOverlap } from "../shared/contracts.ts";
 import { normalized, repeatKey, safeText } from "./auto-memory.ts";
 import { initRecapSchema } from "./recaps.ts";
 import { endingLiteral, styleGroups, styleKey } from "./style.ts";
 import { sameContext, scopeId } from "./context.ts";
+import { autoKey, BUSY_TIMEOUT_MS, initUsageSchema, keywordScore, observeRows, recapScore, selectFound, USED_WINDOW_MS, UsageRecorder, type KeyChange, type UsageContext } from "./usage.ts";
 import type { z } from "zod";
 
 type Proposal = z.infer<typeof proposalSchema>;
@@ -136,6 +137,8 @@ const WINDOW_MS = 30 * 86_400_000;
 const EXPIRE_MS = 7 * 86_400_000;
 const MAX_PENDING_PER_HOST = 5;
 const MAX_AGENT_SUGGESTIONS_PER_SESSION = 3;
+const MAX_CHANGE_TARGETS = 5;
+const MIN_ACTIVE_DAYS = 30;
 
 type SuggestionCandidate = { hostId: string; local: { kind: string; id: string }; hash: string; text: string; normalizedText: string; agentId: string; turnId: string; now: number };
 type SuggestionResolution = { action: "save"; generation: string; suggestionId: string; revision: number; text: string; scope: "local" | "host"; overlapToken?: string }
@@ -169,7 +172,7 @@ function isSuppressed(db: DatabaseSync, { hostId, local, hash, text, normalizedT
 
 function sameStyle(db: DatabaseSync, host: string, scope: { kind: string; id: string }, text: string, except?: number) {
   const key = styleKey(text);
-  return key && db.prepare(`SELECT rowid, source FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
+  return key && db.prepare(`SELECT rowid, source, ${autoKey()} AS item_key FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ?
     AND rowid <> ? AND kind IN ('style','preference') AND smem_style(text) = ?
     ORDER BY (normalized = ?) DESC, rowid DESC LIMIT 1`).get(host, scope.kind, scope.id, except ?? 0, key, normalized(text));
 }
@@ -188,6 +191,151 @@ function isStyleDirective(source: SQLOutputValue | undefined) {
   if (typeof source !== "string") return false;
   try { return JSON.parse(source)?.directiveKind !== "preference"; }
   catch { return true; }
+}
+
+type ChangeSource = { collection: "approved" | "auto"; key: string; scope: AutoScope; text: string; source: string; pinned: boolean };
+type ChangeRequest = {
+  hostId: string; kind: MemoryChangeView["kind"]; turn?: { agentId: string; turnId: string };
+  fingerprint: string; text: string; reason: string; targets: ChangeSource[]; now: number;
+};
+type ChangeSearch = { hostId: string; scopes: AutoScope[]; action: "forget" | "revise"; query: string; text: string; agentId: string; turnId: string; now: number };
+export type CleanupRow = ChangeSource & { kind: string | null; style: boolean; idle: boolean };
+export type CleanupProposal = { kind: "merge" | "contradiction" | "decay"; text: string; reason: string; targets: CleanupRow[] };
+type ChangeFailure = { status: "conflict" | "invalid" | "duplicate" } | { status: "overlap"; overlap: StyleOverlap };
+
+// Rolls back every change already made for the request and carries the result to report.
+class ChangeRejected extends Error {
+  result: ChangeFailure;
+  constructor(result: ChangeFailure) {
+    super(`Memory change rejected: ${result.status}`);
+    this.result = result;
+  }
+}
+
+function sweepChanges(db: DatabaseSync, now: number) {
+  db.prepare(`UPDATE memory_change_requests SET status = 'expired', proposed_text = '', reason = '', revision = revision + 1, resolved_at_ms = ?
+    WHERE status = 'pending' AND created_at_ms <= ?`).run(now, now - EXPIRE_MS);
+}
+
+function closeChange(db: DatabaseSync, id: string, status: "applied" | "dismissed" | "expired", now: number) {
+  db.prepare("UPDATE memory_change_requests SET status = ?, proposed_text = '', reason = '', revision = revision + 1, resolved_at_ms = ? WHERE id = ?").run(status, now, id);
+}
+
+function insertChange(db: DatabaseSync, { hostId, kind, turn, fingerprint, text, reason, targets, now }: ChangeRequest) {
+  const id = randomUUID();
+  db.prepare(`INSERT INTO memory_change_requests (id, host_id, origin, kind, agent_id, turn_id, fingerprint, proposed_text, reason, status, revision, created_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?)`)
+    .run(id, hostId, turn ? "chat" : "cleanup", kind, turn?.agentId ?? null, turn?.turnId ?? null, fingerprint, text, reason, now);
+  const insert = db.prepare(`INSERT INTO memory_change_targets (request_id, position, collection, row_key, scope_kind, scope_id, text_hash, source_hash, pinned)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  // Only hashes are stored, so deleting a memory leaves no copy of its text here.
+  for (const [position, target] of targets.entries()) {
+    const { collection, row_key, scope_kind, scope_id, text_hash, source_hash } = targetRow(target);
+    insert.run(id, position, collection, row_key, scope_kind, scope_id, text_hash, source_hash, Number(target.pinned));
+  }
+  return id;
+}
+
+function changeTargets(db: DatabaseSync, requestId: string) {
+  return db.prepare("SELECT * FROM memory_change_targets WHERE request_id = ? ORDER BY position").all(requestId);
+}
+
+function targetRow({ collection, key, scope, text, source }: ChangeSource) {
+  return { collection, row_key: key, scope_kind: scope.kind, scope_id: scope.id, text_hash: sourceHash(text), source_hash: sourceHash(source) };
+}
+
+// Hosts may share a database and a project. Approved memories without a recorded host stay shared, as in lookups.
+function foreignApproved(row: Row, hostId: string) {
+  if (row.scope_kind === "host") return row.scope_id !== hostId;
+  const owner = sourceHost(row.source);
+  return owner !== undefined && owner !== hostId;
+}
+
+// Returns the row only while it is exactly the one the request was made for.
+function currentTarget(db: DatabaseSync, hostId: string, target: Row) {
+  const row = target.collection === "approved"
+    ? db.prepare(`SELECT id AS item_key, text, source, scope_kind, scope_id, NULL AS kind, ${isPinned} AS pinned, CASE WHEN ${startupTarget} THEN 1 ELSE 0 END AS startup, ${settingsCreated("m")} AS created
+      FROM memories m WHERE id = ? AND scope_kind = ? AND scope_id = ?`).get(target.row_key!, target.scope_kind!, target.scope_id!)
+    : db.prepare(`SELECT ${autoKey()} AS item_key, text, source, kind, 0 AS pinned, 0 AS startup, 0 AS created FROM auto_memories WHERE ${autoRow}`)
+      .get(Number(target.row_key), hostId, target.scope_kind!, target.scope_id!);
+  if (row && target.collection === "approved" && foreignApproved(row, hostId)) return;
+  return row && sourceHash(row.text) === target.text_hash && sourceHash(row.source) === target.source_hash ? row : undefined;
+}
+
+// Tells unwritten counts which stored row they belong to.
+function usedRow(row: Row) {
+  return { key: String(row.item_key), rowid: Number(row.rowid), source: String(row.source) };
+}
+
+// The project of each workspace, or null for one without a project. A workspace that could not be read is missing.
+export type WorkspaceProjects = ReadonlyMap<string, string | null>;
+
+// Earlier styles that take effect again when the given automatic memories are deleted.
+function revealedStyles(db: DatabaseSync, hostId: string, removed: Row[], projects: WorkspaceProjects) {
+  const revealed = new Map<number, string>();
+  const automatic = removed.filter((target) => target.collection === "auto");
+  // One request can delete a project style and the host style behind it, so every scope ignores all deleted rows.
+  const rowids = new Set(automatic.map((target) => Number(target.row_key)));
+  const scopes = new Map(automatic.map((target) => [JSON.stringify([target.scope_kind, target.scope_id]), { kind: String(target.scope_kind), id: String(target.scope_id) }]));
+  for (const scope of scopes.values()) {
+    const projectId = scope.kind === "workspace" ? projects.get(scope.id) : null;
+    // An unknown project may have a style that hides the host's, so name neither.
+    if (projectId === undefined) continue;
+    const rows = db.prepare(`${activeAuto} SELECT rowid, text, smem_groups(text) AS style_groups FROM scoped
+      WHERE kind IN ('style','preference') ORDER BY specificity, rowid DESC`)
+      .all(...(projectId ? autoScopes(hostId, { kind: "project", id: projectId }, scope.id) : autoScopes(hostId, scope)));
+    const before = new Set<string>();
+    const after = new Set<string>();
+    for (const row of rows) {
+      const groups = JSON.parse(String(row.style_groups)) as string[];
+      const wasHidden = groups.some((group) => before.has(group));
+      for (const group of groups) before.add(group);
+      if (rowids.has(Number(row.rowid))) continue;
+      if (wasHidden && !groups.some((group) => after.has(group))) revealed.set(Number(row.rowid), String(row.text));
+      for (const group of groups) after.add(group);
+    }
+  }
+  return [...revealed.values()];
+}
+
+// An edited memory keeps its first source, which still names the host it came from.
+function sourceHost(source: SQLOutputValue | undefined): string | undefined {
+  try {
+    let data = JSON.parse(String(source));
+    if (data?.verification === "settings-edit") data = JSON.parse(data.original);
+    const owner: unknown = data?.context?.serverId;
+    return typeof owner === "string" && owner ? owner : undefined;
+  } catch { /* Older memories may have plain-text sources. */ }
+}
+
+function startupRows(db: DatabaseSync, hostId: string) {
+  const pinned = db.prepare(`SELECT m.id, m.text FROM startup_pins p JOIN memories m ON m.id = p.memory_id WHERE ${pinEligible("m")} AND m.scope_id = ?
+    ORDER BY p.rowid DESC LIMIT 5`).all(hostId);
+  return pinned.length ? pinned : db.prepare(`SELECT m.id, m.text FROM memories m WHERE ${startupEligible} AND m.scope_id = ?
+    ORDER BY m.rowid DESC LIMIT 5`).all(hostId);
+}
+
+function startupAutoRows(db: DatabaseSync, hostId: string, local: AutoScope, workspaceId?: string) {
+  // Keep a separate budget for response styles. Legacy free text stays search-only.
+  return db.prepare(`${activeAuto}, eligible AS (
+      SELECT rowid, text, scope_kind, kind, specificity, ${styleRow} AS style, ${endingRow} AS ending
+      FROM active WHERE smem_safe(text) AND (
+        (${styleRow} AND (${settingsEdited} OR smem_style(text) IS NOT NULL))
+        OR (NOT ${styleRow} AND kind IN ('preference', 'procedure') AND
+          CASE WHEN json_valid(source) THEN json_extract(source, '$.format') = 'paseo-smem-auto' ELSE 0 END)
+      )
+    ), ordered AS (
+      SELECT *, row_number() OVER (PARTITION BY style ORDER BY ending DESC, specificity, rowid DESC) AS position
+      FROM eligible
+    ) SELECT rowid, text, kind, scope_kind, style FROM ordered WHERE position <= 5 ORDER BY position`)
+    .all(...autoScopes(hostId, local, workspaceId));
+}
+
+// What a new conversation in this scope receives without asking.
+function startupKeys(db: DatabaseSync, hostId: string, scope: AutoScope) {
+  const keys = new Set(startupAutoRows(db, hostId, scope).map((row) => `auto:${row.rowid}`));
+  if (scope.kind === "host") for (const row of startupRows(db, hostId)) keys.add(`approved:${row.id}`);
+  return keys;
 }
 
 function insertSuggestion(db: DatabaseSync, origin: "repeat" | "agent", occurrences: number, { hostId, local, hash, text, agentId, turnId, now }: SuggestionCandidate) {
@@ -212,9 +360,12 @@ export class MemoryService {
   private dbPath: string | undefined;
   private generation = "";
   private journalMode: string | undefined;
-  private busyTimeoutMs = 3000;
+  private busyTimeoutMs = BUSY_TIMEOUT_MS;
+  private usage = new UsageRecorder();
+  // Applied to counts still in memory once the transaction that changed the rows commits.
+  private keyChanges: KeyChange[] = [];
 
-  configure(path: string, onReady?: () => void) {
+  configure(path: string, onReady?: () => void, now = Date.now()) {
     if (!isAbsolute(path)) throw new Error("An absolute database path is required.");
     const db = new DatabaseSync(path);
     let journalMode: string;
@@ -229,6 +380,9 @@ export class MemoryService {
       });
       db.function("smem_ending", { deterministic: true }, (value) =>
         typeof value === "string" && endingLiteral(value) && safeText(value) ? 1 : 0);
+      db.function("smem_keyword", { deterministic: true }, (text, query) => keywordScore(String(text), String(query)));
+      db.function("smem_recap", { deterministic: true }, (title, summary, files, query) =>
+        recapScore(String(title), String(summary), String(files), String(query)));
       db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -267,12 +421,14 @@ export class MemoryService {
         db.exec(ftsIndex("memories", "text") + ftsIndex("auto_memories", "normalized"));
         for (const fts of ["memories_fts", "auto_memories_fts"]) if (!existing.has(fts)) db.exec(`INSERT INTO ${fts}(${fts}) VALUES ('rebuild')`);
         initRecapSchema(db);
+        initUsageSchema(db, now);
         db.exec("COMMIT");
       } catch (error) { db.exec("ROLLBACK"); throw error; }
       journalMode = String(db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode);
       if (journalMode.toLowerCase() !== "wal") throw new Error(`SQLite WAL mode could not be enabled (journal_mode=${journalMode}).`);
       onReady?.();
     } catch (error) { db.close(); throw error; }
+    this.usage.attach(db);
     this.db?.close();
     this.db = db;
     this.dbPath = path;
@@ -328,25 +484,26 @@ export class MemoryService {
     this.proposals.delete(id);
     return selected.length;
   }
-  lookup(scopes: { kind: string; id: string }[], options: { query?: string; limit?: number } = {}) {
+  lookup(scopes: { kind: string; id: string }[], options: { query?: string; limit?: number; usage?: UsageContext } = {}) {
     const unique = [...new Map(scopes.map((scope) => [JSON.stringify([scope.kind, scope.id]), scope])).values()];
     return this.transaction("BEGIN", (db) => {
       const filter = textFilter("text", "memories_fts", options.query ?? "", true);
       const where = `(${unique.map(() => "(scope_kind = ? AND scope_id = ?)").join(" OR ")})${filter.sql}`;
       const params = [...unique.flatMap((scope) => [scope.kind, scope.id]), ...filter.params];
       const total = Number(db.prepare(`SELECT count(*) AS n FROM memories WHERE ${where}`).get(...params)?.n);
-      const memories = db.prepare(`SELECT id, text, scope_kind, scope_id, source FROM memories WHERE ${where} ORDER BY rowid DESC LIMIT ?`).all(...params, options.limit ?? 20)
+      const phrase = foldCase((options.query ?? "").split(/\s+/).filter(Boolean).join(" "));
+      const memories = db.prepare(`WITH found AS (
+          SELECT rowid, id, text, scope_kind, scope_id, source, id AS item_key, ${phrase ? "smem_keyword(smem_lower(text), ?)" : "0"} AS keyword FROM memories WHERE ${where}
+        ) ${selectFound("approved", Boolean(phrase))}`)
+        .all(...(phrase ? [phrase] : []), ...params, ...(phrase ? [(options.usage?.now ?? Date.now()) - USED_WINDOW_MS] : []), options.limit ?? 20)
         .map((row) => ({ id: String(row.id), text: String(row.text), scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, source: String(row.source) }));
+      if (options.usage) this.usage.record(options.usage, "approved", memories.map(({ id }) => ({ key: id })));
       return { total, truncated: total > memories.length, memories };
     });
   }
   startupInstructions(hostId: string) {
     if (!this.db) return undefined;
-    const pinned = this.db.prepare(`SELECT m.text FROM startup_pins p JOIN memories m ON m.id = p.memory_id WHERE ${pinEligible("m")} AND m.scope_id = ?
-      ORDER BY p.rowid DESC LIMIT 5`).all(hostId);
-    const rows = pinned.length ? pinned : this.db.prepare(`SELECT m.text FROM memories m WHERE ${startupEligible} AND m.scope_id = ?
-      ORDER BY m.rowid DESC LIMIT 5`).all(hostId);
-    return rows.map((r) => String(r.text));
+    return startupRows(this.db, hostId).map((r) => String(r.text));
   }
   learnStyle(candidate: SuggestionCandidate, scope: AutoScope, source: string) {
     if (!this.db) return { status: "unavailable" as const };
@@ -418,6 +575,7 @@ export class MemoryService {
         // A → B → A reactivates the old row without creating a second copy of A.
         db.prepare(`UPDATE auto_memories SET rowid = (SELECT MAX(rowid) + 1 FROM auto_memories),
           kind = 'style', text = ?, normalized = ?, source = ? WHERE rowid = ?`).run(text, normalized, source, match.rowid!);
+        this.moveAuto(db, match, hostId, scope, normalized);
         return "saved" as const;
       }
       const result = db.prepare(`INSERT INTO auto_memories (host_id, scope_kind, scope_id, kind, text, normalized, source)
@@ -431,31 +589,24 @@ export class MemoryService {
     const styles: string[] = [];
     const memories: { kind: string; scope: string; text: string }[] = [];
     if (!this.db) return { styles, memories };
-    // Keep a separate budget for response styles. Legacy free text stays search-only.
-    const rows = this.db.prepare(`${activeAuto}, eligible AS (
-        SELECT rowid, text, scope_kind, kind, specificity, ${styleRow} AS style, ${endingRow} AS ending
-        FROM active WHERE smem_safe(text) AND (
-          (${styleRow} AND (${settingsEdited} OR smem_style(text) IS NOT NULL))
-          OR (NOT ${styleRow} AND kind IN ('preference', 'procedure') AND
-            CASE WHEN json_valid(source) THEN json_extract(source, '$.format') = 'paseo-smem-auto' ELSE 0 END)
-        )
-      ), ordered AS (
-        SELECT *, row_number() OVER (PARTITION BY style ORDER BY ending DESC, specificity, rowid DESC) AS position
-        FROM eligible
-      ) SELECT text, kind, scope_kind, style FROM ordered WHERE position <= 5 ORDER BY position`)
-      .all(...autoScopes(hostId, local, workspaceId));
-    for (const row of rows) {
+    for (const row of startupAutoRows(this.db, hostId, local, workspaceId)) {
       if (row.style) styles.push(String(row.text));
       else memories.push({ kind: String(row.kind), scope: String(row.scope_kind), text: String(row.text) });
     }
     return { styles, memories };
   }
-  lookupAuto(hostId: string, local: AutoScope, query: string, workspaceId?: string) {
+  lookupAuto(hostId: string, local: AutoScope, query: string, workspaceId?: string, usage?: UsageContext) {
     if (!this.db) return [];
-    const filter = textFilter("normalized", "auto_memories_fts", normalized(query), false);
-    return this.db.prepare(`${activeAuto} SELECT text, CASE WHEN ${styleRow} THEN 'style' ELSE kind END AS kind,
-      scope_kind AS scope FROM active WHERE smem_safe(text)${filter.sql}
-      ORDER BY specificity, rowid DESC LIMIT 5`).all(...autoScopes(hostId, local, workspaceId), ...filter.params);
+    const phrase = normalized(query);
+    const filter = textFilter("normalized", "auto_memories_fts", phrase, false);
+    const rows = this.db.prepare(`${activeAuto}, found AS (
+        SELECT rowid, text, CASE WHEN ${styleRow} THEN 'style' ELSE kind END AS kind, scope_kind AS scope, specificity, source,
+          ${autoKey()} AS item_key, ${phrase ? "smem_keyword(normalized, ?)" : "0"} AS keyword
+        FROM active WHERE smem_safe(text)${filter.sql}
+      ) ${selectFound("auto", Boolean(phrase), "rowid DESC", "specificity, ")}`)
+      .all(...autoScopes(hostId, local, workspaceId), ...(phrase ? [phrase] : []), ...filter.params, ...(phrase ? [(usage?.now ?? Date.now()) - USED_WINDOW_MS] : []), 5);
+    if (usage) this.usage.record(usage, "auto", rows.map(usedRow));
+    return rows.map(({ text, kind, scope }) => ({ text, kind, scope }));
   }
   status(config: { configuredPath: string | null; lastError: string | null; autoMemory: { learn: boolean; use: boolean } }) {
     const base = { ...config, connectedPath: this.dbPath ?? null, connected: Boolean(this.db), generation: this.generation || null, journalMode: this.journalMode ?? null, busyTimeoutMs: this.busyTimeoutMs };
@@ -521,14 +672,15 @@ export class MemoryService {
     });
   }
   editApproved(target: ApprovedTarget, text: string) {
-    return this.change(target.generation, (db) => {
-      const row = db.prepare(`SELECT text, source, ${editedOriginal}, ${settingsCreated("m")} AS created FROM memories m WHERE id = ?`).get("paseo-smem-source", 3, target.id);
-      if (!row) return { status: "not_found" as const };
-      if (changed(row, target)) return { status: "conflict" as const };
-      db.prepare("UPDATE memories SET text = ?, source = ? WHERE id = ?").run(text, row.created ? String(row.source) : editedSource("paseo-smem-source", 3, row), target.id);
-      const unpinned = db.prepare(`DELETE FROM startup_pins WHERE memory_id = ? AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = ? AND ${pinEligible("m")})`).run(target.id, target.id);
-      return Number(unpinned.changes) > 0 ? { status: "updated" as const, unpinned: true } : { status: "updated" as const };
-    });
+    return this.change(target.generation, (db) => this.editApprovedRow(db, target, text));
+  }
+  private editApprovedRow(db: DatabaseSync, target: ApprovedTarget, text: string) {
+    const row = db.prepare(`SELECT text, source, ${editedOriginal}, ${settingsCreated("m")} AS created FROM memories m WHERE id = ?`).get("paseo-smem-source", 3, target.id);
+    if (!row) return { status: "not_found" as const };
+    if (changed(row, target)) return { status: "conflict" as const };
+    db.prepare("UPDATE memories SET text = ?, source = ? WHERE id = ?").run(text, row.created ? String(row.source) : editedSource("paseo-smem-source", 3, row), target.id);
+    const unpinned = db.prepare(`DELETE FROM startup_pins WHERE memory_id = ? AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = ? AND ${pinEligible("m")})`).run(target.id, target.id);
+    return Number(unpinned.changes) > 0 ? { status: "updated" as const, unpinned: true } : { status: "updated" as const };
   }
   pin(target: ApprovedTarget, pinned: boolean) {
     return this.change(target.generation, (db) => {
@@ -558,54 +710,303 @@ export class MemoryService {
   }
   editAuto(target: AutoTarget, text: string) {
     if (!safeText(text)) return { status: "invalid" as const, error: "The text does not meet the automatic memory safety rules." };
-    const key = [target.rowid, target.hostId, target.scope.kind, target.scope.id];
     try {
-      return this.change(target.generation, (db) => {
-        const row = db.prepare(`SELECT kind, text, source, ${editedOriginal} FROM auto_memories WHERE ${autoRow}`).get("paseo-smem-auto", 2, ...key);
-        if (!row) return { status: "not_found" as const };
-        if (changed(row, target)) return { status: "conflict" as const };
-        const kind = row.kind === "procedure" ? "procedure" :
-          row.kind === "style" || styleKey(String(row.text)) || styleKey(text) ? "style" : "preference";
-        const overlap = kind === "style" ? styleOverlap(db, target.hostId, target.scope, text, `edit:${target.rowid}`) : undefined;
-        const choice = checkChoice(overlap, target.overlapToken);
-        if (choice) return choice;
-        if (overlap?.existing.some((entry) => entry.scope === target.scope.kind && entry.text === row.text)) {
-          // Replacing the active instruction from settings keeps the same history as a chat choice.
-          const status = this.saveAuto(target.hostId, target.scope, "style", text, normalized(text), editedSource("paseo-smem-auto", 2, row));
-          return { status: status === "saved" ? "updated" as const : "duplicate" as const };
-        }
-        const promote = kind === "style" && styleGroups(styleKey(text)).length > 0 &&
-          (Boolean(overlap) || previousStyles(db, target.hostId, target.scope).has(target.rowid));
-        const restore = promote && row.text === text;
-        if (!restore && kind === "style" && sameStyle(db, target.hostId, target.scope, text, target.rowid)) return { status: "duplicate" as const };
-        const newest = promote ? "rowid = (SELECT MAX(rowid) + 1 FROM auto_memories)," : "";
-        const source = restore ? String(row.source) : editedSource("paseo-smem-auto", 2, row);
-        db.prepare(`UPDATE auto_memories SET ${newest} kind = ?, text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(kind, text, normalized(text), source, ...key);
-        return { status: "updated" as const };
-      });
+      return this.change(target.generation, (db) => this.editAutoRow(db, target, text));
     } catch (error) {
       if (error instanceof Error && "errcode" in error && error.errcode === 2067) return { status: "duplicate" as const };
       throw error;
     }
   }
+  private editAutoRow(db: DatabaseSync, target: AutoTarget, text: string) {
+    const key = [target.rowid, target.hostId, target.scope.kind, target.scope.id];
+    const row = db.prepare(`SELECT rowid, kind, text, source, ${autoKey()} AS item_key, ${editedOriginal} FROM auto_memories WHERE ${autoRow}`).get("paseo-smem-auto", 2, ...key);
+    if (!row) return { status: "not_found" as const };
+    if (changed(row, target)) return { status: "conflict" as const };
+    const kind = row.kind === "procedure" ? "procedure" :
+      row.kind === "style" || styleKey(String(row.text)) || styleKey(text) ? "style" : "preference";
+    const overlap = kind === "style" ? styleOverlap(db, target.hostId, target.scope, text, `edit:${target.rowid}`) : undefined;
+    const choice = checkChoice(overlap, target.overlapToken);
+    if (choice) return choice;
+    if (overlap?.existing.some((entry) => entry.scope === target.scope.kind && entry.text === row.text)) {
+      // Replacing the active instruction from settings keeps the same history as a chat choice.
+      const status = this.saveAuto(target.hostId, target.scope, "style", text, normalized(text), editedSource("paseo-smem-auto", 2, row));
+      return { status: status === "saved" ? "updated" as const : "duplicate" as const };
+    }
+    const promote = kind === "style" && styleGroups(styleKey(text)).length > 0 &&
+      (Boolean(overlap) || previousStyles(db, target.hostId, target.scope).has(target.rowid));
+    const restore = promote && row.text === text;
+    if (!restore && kind === "style" && sameStyle(db, target.hostId, target.scope, text, target.rowid)) return { status: "duplicate" as const };
+    const newest = promote ? "rowid = (SELECT MAX(rowid) + 1 FROM auto_memories)," : "";
+    const source = restore ? String(row.source) : editedSource("paseo-smem-auto", 2, row);
+    db.prepare(`UPDATE auto_memories SET ${newest} kind = ?, text = ?, normalized = ?, source = ? WHERE ${autoRow}`).run(kind, text, normalized(text), source, ...key);
+    this.moveAuto(db, row, target.hostId, target.scope, normalized(text));
+    return { status: "updated" as const };
+  }
+  // An update can change the key, the rowid and the source of the row that unwritten counts refer to.
+  private moveAuto(db: DatabaseSync, from: Row, hostId: string, scope: AutoScope, text: string) {
+    const row = db.prepare(`SELECT rowid, source, ${autoKey()} AS item_key FROM auto_memories WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND normalized = ?`)
+      .get(hostId, scope.kind, scope.id, text)!;
+    this.keyChanges.push({ collection: "auto", from: usedRow(from), to: usedRow(row) });
+  }
   deleteApproved(target: ApprovedTarget) {
-    return this.change(target.generation, (db) => {
-      const row = db.prepare("SELECT text, source FROM memories WHERE id = ?").get(target.id);
-      if (!row) return { status: "not_found" as const };
-      if (changed(row, target)) return { status: "conflict" as const };
-      db.prepare("DELETE FROM memories WHERE id = ?").run(target.id);
-      return { status: "deleted" as const };
-    });
+    return this.change(target.generation, (db) => this.deleteApprovedRow(db, target));
+  }
+  private deleteApprovedRow(db: DatabaseSync, target: ApprovedTarget) {
+    const row = db.prepare("SELECT text, source FROM memories WHERE id = ?").get(target.id);
+    if (!row) return { status: "not_found" as const };
+    if (changed(row, target)) return { status: "conflict" as const };
+    db.prepare("DELETE FROM memories WHERE id = ?").run(target.id);
+    this.keyChanges.push({ collection: "approved", from: { key: target.id } });
+    return { status: "deleted" as const };
   }
   deleteAuto(target: AutoTarget) {
+    return this.change(target.generation, (db) => this.deleteAutoRow(db, target));
+  }
+  private deleteAutoRow(db: DatabaseSync, target: AutoTarget) {
     const key = [target.rowid, target.hostId, target.scope.kind, target.scope.id];
-    return this.change(target.generation, (db) => {
-      const row = db.prepare(`SELECT text, source FROM auto_memories WHERE ${autoRow}`).get(...key);
-      if (!row) return { status: "not_found" as const };
-      if (changed(row, target)) return { status: "conflict" as const };
-      db.prepare(`DELETE FROM auto_memories WHERE ${autoRow}`).run(...key);
-      return { status: "deleted" as const };
+    const row = db.prepare(`SELECT rowid, text, source, ${autoKey()} AS item_key FROM auto_memories WHERE ${autoRow}`).get(...key);
+    if (!row) return { status: "not_found" as const };
+    if (changed(row, target)) return { status: "conflict" as const };
+    db.prepare(`DELETE FROM auto_memories WHERE ${autoRow}`).run(...key);
+    this.keyChanges.push({ collection: "auto", from: usedRow(row) });
+    return { status: "deleted" as const };
+  }
+  requestChange({ hostId, scopes, action, query, text, agentId, turnId, now }: ChangeSearch) {
+    if (!this.db) return { status: "unavailable" as const };
+    return this.transaction("BEGIN IMMEDIATE", (db) => {
+      sweepChanges(db, now);
+      const prior = db.prepare("SELECT status FROM memory_change_requests WHERE agent_id = ? AND turn_id = ?").get(agentId, turnId);
+      if (prior) return { status: prior.status === "pending" ? "pending" as const : "duplicate" as const };
+      const scoped = `(${scopes.map(() => "(scope_kind = ? AND scope_id = ?)").join(" OR ")})`;
+      const scopeParams = scopes.flatMap((scope) => [scope.kind, scope.id]);
+      const approved = textFilter("text", "memories_fts", query, true);
+      const automatic = textFilter("normalized", "auto_memories_fts", normalized(query), false);
+      const rows = [
+        ...db.prepare(`SELECT 'approved' AS collection, id AS row_key, text, source, scope_kind, scope_id, ${isPinned} AS pinned FROM memories m
+          WHERE ${scoped}${approved.sql} ORDER BY rowid DESC`).all(...scopeParams, ...approved.params).filter((row) => !foreignApproved(row, hostId)),
+        ...db.prepare(`SELECT 'auto' AS collection, rowid AS row_key, text, source, scope_kind, scope_id, 0 AS pinned FROM auto_memories
+          WHERE host_id = ? AND ${scoped}${automatic.sql} ORDER BY rowid DESC`).all(hostId, ...scopeParams, ...automatic.params),
+      ];
+      if (!rows.length) return { status: "no_match" as const, matches: 0 };
+      if (rows.length > MAX_CHANGE_TARGETS) return { status: "too_many_matches" as const, matches: rows.length };
+      const waiting = Number(db.prepare("SELECT count(*) AS n FROM memory_change_requests WHERE host_id = ? AND origin = 'chat' AND status = 'pending'").get(hostId)?.n);
+      if (waiting >= MAX_PENDING_PER_HOST) return { status: "limited" as const };
+      const targets = rows.map((row) => ({
+        collection: row.collection === "approved" ? "approved" as const : "auto" as const, key: String(row.row_key),
+        scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, text: String(row.text), source: String(row.source), pinned: Boolean(row.pinned),
+      }));
+      const id = insertChange(db, { hostId, kind: action, turn: { agentId, turnId }, fingerprint: sourceHash(JSON.stringify([agentId, turnId])), text, reason: "", targets, now });
+      return { status: "suggested" as const, matches: rows.length, id, dbPath: this.dbPath };
     });
+  }
+  expireUnpublishedChange(dbPath: string | undefined, id: string, now: number) {
+    if (!this.sameDatabase(dbPath)) return;
+    this.transaction("BEGIN IMMEDIATE", (db) => {
+      if (db.prepare("SELECT 1 FROM memory_change_requests WHERE id = ? AND status = 'pending' AND revision = 1").get(id)) closeChange(db, id, "expired", now);
+    });
+  }
+  // Workspaces whose project decides which styles a waiting request would bring back.
+  changeWorkspaces(requestId: string, hostId: string) {
+    return this.db?.prepare(`SELECT DISTINCT t.scope_id FROM memory_change_targets t JOIN memory_change_requests r ON r.id = t.request_id
+      WHERE r.id = ? AND r.host_id = ? AND r.status = 'pending' AND t.collection = 'auto' AND t.scope_kind = 'workspace'`)
+      .all(requestId, hostId).map((row) => String(row.scope_id)) ?? [];
+  }
+  // Read-only: an overdue request is reported as expired and closed by the next write.
+  getChangeRequest(requestId: string, hostId: string, remove: readonly number[] | undefined, now = Date.now(), projects: WorkspaceProjects = new Map()) {
+    if (!this.db) return { generation: null, request: null };
+    return this.transaction("BEGIN", (db) => {
+      const row = db.prepare("SELECT * FROM memory_change_requests WHERE id = ? AND host_id = ?").get(requestId, hostId);
+      if (!row) return { generation: this.generation, request: null };
+      const pending = row.status === "pending" && Number(row.created_at_ms) > now - EXPIRE_MS;
+      const stored = pending ? changeTargets(db, requestId) : [];
+      const kind = row.kind as MemoryChangeView["kind"];
+      if (pending && remove && (kind === "revise" || new Set(remove).size !== remove.length || remove.some((position) => position >= stored.length))) {
+        throw new Error("Invalid memory selection.");
+      }
+      const targets = stored.map((target) => {
+        const found = currentTarget(db, hostId, target);
+        const current = found && this.stillProposed(db, hostId, row, target, found) ? found : undefined;
+        return {
+          position: Number(target.position), collection: target.collection as "approved" | "auto", available: Boolean(current),
+          text: current ? String(current.text) : "", sourceHash: String(target.source_hash),
+          scope: { kind: String(target.scope_kind), id: String(target.scope_id) },
+          category: !current || current.kind === null ? null : current.kind === "preference" && styleKey(String(current.text)) ? "style" : String(current.kind),
+          pinned: Boolean(current?.pinned), leavesStartup: Boolean(current && !current.created && (current.pinned || current.startup)),
+        };
+      });
+      const selected = remove ?? targets.map(({ position }) => position).filter((position) =>
+        kind === "decay" || (kind === "forget" && targets.length === 1) || ((kind === "merge" || kind === "contradiction") && position > 0));
+      return {
+        generation: this.generation,
+        request: {
+          id: requestId, revision: Number(row.revision), origin: row.origin as MemoryChangeView["origin"], kind,
+          status: row.status === "pending" && !pending ? "expired" as const : row.status as MemoryChangeView["status"],
+          proposedText: pending ? String(row.proposed_text) : "", reason: pending ? String(row.reason) : "", targets,
+          revealed: revealedStyles(db, hostId, stored.filter((target) => selected.includes(Number(target.position))), projects),
+        },
+      };
+    });
+  }
+  // Proposals also depend on state outside the memory itself: the user must have seen the pin that a deletion would remove.
+  private stillProposed(db: DatabaseSync, hostId: string, request: Row, target: Row, row: Row) {
+    if (request.kind === "decay") return !this.inUse(db, hostId, target, row, Number(request.created_at_ms) - USED_WINDOW_MS);
+    return Boolean(row.pinned) === Boolean(target.pinned);
+  }
+  // Pinned, delivered at startup, or looked up after the given time, including lookups that are not written yet.
+  private inUse(db: DatabaseSync, hostId: string, target: Row, row: Row, since: number) {
+    const collection = target.collection === "approved" ? "approved" : "auto";
+    const scope = { kind: String(target.scope_kind), id: String(target.scope_id) };
+    if (row.pinned || startupKeys(db, hostId, scope).has(`${collection}:${target.row_key}`)) return true;
+    const key = String(row.item_key);
+    const written = db.prepare("SELECT last_used_at_ms FROM memory_usage WHERE collection = ? AND item_key = ?").get(collection, key)?.last_used_at_ms;
+    return Math.max(Number(written ?? 0), this.usage.pendingUses(collection).get(key) ?? 0) > since;
+  }
+  resolveChange(input: MemoryChangeResolution, hostId: string, now = Date.now(), projects: WorkspaceProjects = new Map()) {
+    this.usage.flush();
+    try {
+      return this.change(input.generation, (db) => {
+        const request = db.prepare("SELECT * FROM memory_change_requests WHERE id = ? AND host_id = ?").get(input.requestId, hostId);
+        if (!request) return { status: "not_found" as const };
+        if (request.status !== "pending" || Number(request.revision) !== input.revision) return { status: "conflict" as const };
+        if (Number(request.created_at_ms) <= now - EXPIRE_MS) {
+          closeChange(db, input.requestId, "expired", now);
+          return { status: "expired" as const };
+        }
+        if (input.action === "dismiss") {
+          closeChange(db, input.requestId, "dismissed", now);
+          return { status: "dismissed" as const };
+        }
+        const { update, remove } = input;
+        const targets = changeTargets(db, input.requestId);
+        const chosen = [...remove, ...(update ? [update] : [])];
+        const complete = request.kind === "forget" ? !update && remove.length > 0
+          : request.kind === "revise" ? Boolean(update) && !remove.length
+          : request.kind === "decay" ? !update && remove.length === 1
+          // The first target is the one the server chose to keep.
+          : update?.position === 0 && remove.length === targets.length - 1;
+        if (!complete || new Set(chosen.map(({ position }) => position)).size !== chosen.length ||
+          chosen.some(({ position }) => !targets.some((target) => target.position === position))) return { status: "invalid" as const };
+        const resolveTarget = ({ position, expectedText, expectedSourceHash }: (typeof chosen)[number]) => {
+          const target = targets.find((item) => item.position === position)!;
+          const row = currentTarget(db, hostId, target);
+          const expected = { generation: input.generation, expectedText, expectedSourceHash };
+          if (!row || changed(row, expected) || !this.stillProposed(db, hostId, request, target, row)) throw new ChangeRejected({ status: "conflict" });
+          return { target, row, expected };
+        };
+        const removals = remove.map(resolveTarget);
+        const kept = update && resolveTarget(update);
+        const revealed = revealedStyles(db, hostId, removals.map(({ target }) => target), projects);
+        let unpinned = removals.some(({ row }) => row.pinned);
+        const autoTarget = ({ target, expected }: (typeof removals)[number]) => ({
+          ...expected, rowid: Number(target.row_key), hostId, scope: { kind: String(target.scope_kind), id: String(target.scope_id) },
+        });
+        // Delete first: the remaining memory may take over the exact wording of a deleted one.
+        for (const removal of removals) {
+          const { status } = removal.target.collection === "approved"
+            ? this.deleteApprovedRow(db, { ...removal.expected, id: String(removal.target.row_key) }) : this.deleteAutoRow(db, autoTarget(removal));
+          if (status !== "deleted") throw new ChangeRejected({ status: "conflict" });
+        }
+        const text = update?.text.trim() ?? "";
+        // Saving unchanged wording would needlessly mark an approved memory as edited and drop it from startup.
+        if (update && kept && text !== String(kept.row.text).trim()) {
+          const approved = kept.target.collection === "approved";
+          if (!text || (approved ? text.length > 800 : !safeText(text))) throw new ChangeRejected({ status: "invalid" });
+          // Automatic memories have a unique index for this. Approved ones do not.
+          if (approved && db.prepare("SELECT text FROM memories WHERE scope_kind = ? AND scope_id = ? AND id <> ?")
+            .all(kept.target.scope_kind!, kept.target.scope_id!, kept.target.row_key!).some((row) => String(row.text).trim() === text)) throw new ChangeRejected({ status: "duplicate" });
+          const result = approved ? this.editApprovedRow(db, { ...kept.expected, id: String(kept.target.row_key) }, text)
+            : this.editAutoRow(db, { ...autoTarget(kept), overlapToken: update.overlapToken }, text);
+          if (result.status === "overlap") throw new ChangeRejected(result);
+          if (result.status !== "updated") throw new ChangeRejected({ status: result.status === "duplicate" ? "duplicate" : "conflict" });
+          if ("unpinned" in result) unpinned = true;
+        }
+        closeChange(db, input.requestId, "applied", now);
+        return { status: "applied" as const, ...(unpinned ? { unpinned } : {}), ...(revealed.length ? { revealed } : {}) };
+      });
+    } catch (error) {
+      if (error instanceof ChangeRejected) return error.result;
+      if (error instanceof Error && "errcode" in error && error.errcode === 2067) return { status: "duplicate" as const };
+      throw error;
+    }
+  }
+  // Reads one scope of this host. Rows whose owner is unknown are only counted.
+  cleanupRows(generation: string, hostId: string, scope: AutoScope, now: number) {
+    this.usage.flush();
+    return this.change(generation, (db) => {
+      observeRows(db, now);
+      const idleSql = (collection: string) => `coalesce(u.last_used_at_ms, u.first_seen_at_ms) <= ? AND (SELECT count(*) FROM memory_usage_days d
+        WHERE d.collection = '${collection}' AND d.host_id = ? AND d.day > coalesce(u.last_used_at_ms, u.first_seen_at_ms) / 86400000) >= ${MIN_ACTIVE_DAYS}`;
+      const idleParams = [now - USED_WINDOW_MS, hostId];
+      const startup = startupKeys(db, hostId, scope);
+      const toRow = (collection: CleanupRow["collection"], row: Row): CleanupRow => {
+        const text = String(row.text);
+        const style = row.kind === "style" || Boolean(styleKey(text) || endingLiteral(text));
+        const pinned = Boolean(row.pinned);
+        return {
+          collection, key: String(row.row_key), scope, text, source: String(row.source), kind: row.kind === null ? null : String(row.kind), pinned, style,
+          idle: Boolean(row.idle) && !pinned && !style && !startup.has(`${collection}:${row.row_key}`),
+        };
+      };
+      const approved = db.prepare(`SELECT m.id AS row_key, m.text, m.source, NULL AS kind, ${isPinned} AS pinned, ${idleSql("approved")} AS idle
+        FROM memories m JOIN memory_usage u ON u.collection = 'approved' AND u.item_key = m.id
+        WHERE m.scope_kind = ? AND m.scope_id = ? ORDER BY m.rowid DESC`).all(...idleParams, scope.kind, scope.id);
+      const owned = scope.kind === "host" ? approved : approved.filter((row) => sourceHost(row.source) === hostId);
+      const automatic = db.prepare(`SELECT a.rowid AS row_key, a.text, a.source, a.kind, 0 AS pinned, ${idleSql("auto")} AS idle
+        FROM auto_memories a JOIN memory_usage u ON u.collection = 'auto' AND u.item_key = ${autoKey("a.")}
+        WHERE a.host_id = ? AND a.scope_kind = ? AND a.scope_id = ? ORDER BY a.rowid DESC`).all(...idleParams, hostId, scope.kind, scope.id);
+      return {
+        status: "ready" as const, unowned: approved.length - owned.length,
+        rows: [...owned.map((row) => toRow("approved", row)), ...automatic.map((row) => toRow("auto", row))],
+      };
+    });
+  }
+  // Checks the exact text and kind again, because the caller decided from them what may leave this process.
+  cleanupRowsUnchanged(generation: string, hostId: string, rows: readonly CleanupRow[]) {
+    if (!this.db || generation !== this.generation) return false;
+    return this.transaction("BEGIN", (db) => rows.every((row) => {
+      const current = currentTarget(db, hostId, targetRow(row));
+      return current && current.kind === row.kind && (row.collection === "auto" || row.scope.kind === "host" || sourceHost(current.source) === hostId);
+    }));
+  }
+  // Skips proposals whose memories changed, that are already waiting, or that were dismissed recently.
+  saveCleanup(generation: string, hostId: string, proposals: readonly CleanupProposal[], now: number, limit = proposals.length) {
+    return this.change(generation, (db) => {
+      sweepChanges(db, now);
+      let saved = 0;
+      for (const { kind, text, reason, targets: proposed } of proposals) {
+        if (saved >= limit) break;
+        const live = proposed.map((target) => ({ target, hashes: targetRow(target), row: currentTarget(db, hostId, targetRow(target)) }));
+        // Also sees lookups that could not be written because another connection held the lock.
+        if (live.some(({ hashes, row }) => !row || (kind === "decay" && this.inUse(db, hostId, hashes, row, now - USED_WINDOW_MS)))) continue;
+        const targets = live.map(({ target, row }) => ({ ...target, pinned: Boolean(row?.pinned) }));
+        // Memories may have been pinned while the model was running. A single pinned one must be the one to keep.
+        if (kind !== "decay" && targets.filter(({ pinned }) => pinned).length > 1) continue;
+        targets.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+        // A group is the same proposal while its wording is. An unused memory is one particular row, so a new one with the same text counts anew.
+        const fingerprint = sourceHash(JSON.stringify(live.map(({ hashes }) => [hashes.collection, hashes.scope_kind, hashes.scope_id, hashes.text_hash,
+          ...(kind === "decay" ? [hashes.row_key, hashes.source_hash] : [])].join(":")).sort()));
+        if (db.prepare(`SELECT 1 FROM memory_change_requests WHERE host_id = ? AND kind = ? AND fingerprint = ? AND origin = 'cleanup'
+          AND (status = 'pending' OR (status = 'dismissed' AND resolved_at_ms > ?))`).get(hostId, kind, fingerprint, now - USED_WINDOW_MS)) continue;
+        insertChange(db, { hostId, kind, fingerprint, text, reason, targets, now });
+        saved += 1;
+      }
+      return { status: "saved" as const, saved };
+    });
+  }
+  // Every target of a cleanup proposal is in the same scope, so the first one tells where it belongs.
+  listCleanup(hostId: string, now: number, scope: AutoScope) {
+    if (!this.db) return { generation: null, total: 0, requestIds: [], others: [] };
+    const waiting = `FROM memory_change_requests r JOIN memory_change_targets t ON t.request_id = r.id AND t.position = 0
+      WHERE r.host_id = ? AND r.origin = 'cleanup' AND r.status = 'pending' AND r.created_at_ms > ?`;
+    const params = [hostId, now - EXPIRE_MS];
+    const counts = this.db.prepare(`SELECT t.scope_kind, t.scope_id, count(*) AS n ${waiting} GROUP BY t.scope_kind, t.scope_id ORDER BY n DESC`).all(...params)
+      .map((row) => ({ scope: { kind: String(row.scope_kind), id: String(row.scope_id) }, count: Number(row.n) }));
+    const chosen = (entry: (typeof counts)[number]) => entry.scope.kind === scope.kind && entry.scope.id === scope.id;
+    return {
+      generation: this.generation, total: counts.find(chosen)?.count ?? 0, others: counts.filter((entry) => !chosen(entry)),
+      requestIds: this.db.prepare(`SELECT r.id ${waiting} AND t.scope_kind = ? AND t.scope_id = ? ORDER BY r.created_at_ms DESC, r.id LIMIT 50`)
+        .all(...params, scope.kind, scope.id).map((row) => String(row.id)),
+    };
   }
   recordRepeat(candidate: SuggestionCandidate, threshold: number, autoSave: boolean, scope: AutoScope = { kind: "host", id: candidate.hostId }) {
     if (!this.db) return { status: "unavailable" as const };
@@ -649,8 +1050,7 @@ export class MemoryService {
     });
   }
   expireUnpublishedSuggestion(dbPath: string | undefined, id: string, agentId: string, now = Date.now()) {
-    const canonical = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
-    if (!this.db || !this.dbPath || !dbPath || canonical(this.dbPath) !== canonical(dbPath)) return;
+    if (!this.sameDatabase(dbPath)) return;
     this.transaction("BEGIN IMMEDIATE", (db) => {
       const row = db.prepare("SELECT agent_id FROM memory_suggestions WHERE id = ? AND status = 'pending' AND revision = 1").get(id);
       if (!row) return;
@@ -730,9 +1130,17 @@ export class MemoryService {
     });
   }
   database() {
-    return this.db ? { db: this.db, generation: this.generation } : undefined;
+    return this.db ? { db: this.db, generation: this.generation, usage: this.usage } : undefined;
   }
-  close() { this.db?.close(); this.db = undefined; }
+  close() {
+    this.usage.attach(undefined);
+    this.db?.close();
+    this.db = undefined;
+  }
+  private sameDatabase(dbPath: string | undefined) {
+    const canonical = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+    return Boolean(this.db && this.dbPath && dbPath && canonical(this.dbPath) === canonical(dbPath));
+  }
   private connected() {
     if (!this.db) throw new Error("Database path has not been configured.");
     return this.db;
@@ -745,10 +1153,13 @@ export class MemoryService {
   private transaction<T>(begin: string, apply: (db: DatabaseSync) => T) {
     const db = this.connected();
     db.exec(begin);
+    this.keyChanges = [];
+    let result: T;
     try {
-      const result = apply(db);
+      result = apply(db);
       db.exec("COMMIT");
-      return result;
     } catch (error) { db.exec("ROLLBACK"); throw error; }
+    for (const change of this.keyChanges) this.usage.moveKey(change);
+    return result;
   }
 }

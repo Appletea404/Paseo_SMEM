@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { normalize } from "node:path";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { autoLearnInput, autoLookupInput, autoMemorySaved, defaultStyleRules, memorySuggestionItem, type StyleRules } from "../shared/contracts.ts";
+import { mentionsChangeRequest } from "./changes.ts";
 import { session } from "./context.ts";
 import type { MemoryService } from "./memory.ts";
 import { readRuntimeConfig } from "./runtime.ts";
@@ -43,11 +44,11 @@ function userMessage(entry: Entry): entry is Entry & { item: { type: "user_messa
     !/<\/?paseo-(?:system|message)\b/i.test(entry.item.text);
 }
 
-function isUser(entry: Entry): entry is UserEntry {
+export function isUser(entry: Entry): entry is UserEntry {
   return userMessage(entry) && Boolean(entry.item.clientMessageId);
 }
 
-function isRecapRequest(entry: UserEntry) {
+export function isRecapRequest(entry: UserEntry) {
   return entry.item.clientMessageId.startsWith(RECAP_REQUEST_PREFIX);
 }
 
@@ -167,19 +168,28 @@ export function repeatHash(hostId: string, text: string) {
   return createHash("sha256").update(JSON.stringify([hostId, key ? ["style", key] : repeatKey(text)])).digest("hex");
 }
 
+function mentionsCommand(text: string) {
+  return /`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text);
+}
+
+// Approved memories have no stored kind, so their wording has to show whether they describe commands to run.
+export function describesProcedure(text: string) {
+  return mentionsCommand(text) ||
+    /^(?:git|npm|pnpm|yarn|npx|node|python|python3|pytest|cargo|cmake|docker|kubectl|ssh|scp|curl|wget|powershell|pwsh|bash)\b/i.test(text) ||
+    /^(?:go\s+(?:test|build|run|vet|fmt|mod)|make\s+(?:test|build|clean|all|install|-))/i.test(text);
+}
+
 function suggestible(raw: string) {
   const text = raw.trim();
   return safeText(text) && text.length <= 240 &&
     (Boolean(styleKey(text)) || (text.length >= 8 && text.split(/\s+/).length >= 2 && !/[?？]/.test(text))) &&
-    !/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text) &&
-    !/^(?:git|npm|pnpm|yarn|npx|node|python|python3|pytest|cargo|cmake|docker|kubectl|ssh|scp|curl|wget|powershell|pwsh|bash)\b/i.test(text) &&
-    !/^(?:go\s+(?:test|build|run|vet|fmt|mod)|make\s+(?:test|build|clean|all|install|-))/i.test(text);
+    !describesProcedure(text);
 }
 
 function validDirectiveText(raw: string) {
   const text = raw.trim();
   if (!text || text.length > 240 || !safeText(text)) return false;
-  if (/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(text)) return false;
+  if (mentionsCommand(text)) return false;
   return Boolean(styleKey(text)) || (text.length >= 8 && !/[?？]|(?:인가요|일까|할까요|될까요|어떻게 될지)[.!~]*$/.test(text));
 }
 
@@ -249,6 +259,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
     // Some initial prompts have no client message ID. They can read memories, but cannot supply learning evidence.
     if (!active || !isUser(active.user)) return skipped("unverified_turn");
     if (isRecapRequest(active.user)) return skipped("recap_request");
+    if (mentionsChangeRequest(active.user.item.text)) return skipped("memory_change_request");
     if (!config.autoMemory?.learn) return skipped("learning_disabled");
     const rules = config.styleRules ?? defaultStyleRules;
     const { context, local, snapshot, page, user, turn } = active;
@@ -296,9 +307,9 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       return publishSuggestion(paseo, agent.id, result.id, result.dbPath);
     }
     const original = retry?.source ?? user;
-    const mentionsCommand = /`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(candidate.text);
-    const kind = input?.kind ?? (mentionsCommand ? "procedure" : "preference");
-    if (input?.suggest && (candidate.style || kind !== "preference" || mentionsCommand)) return skipped("suggestion_not_applicable");
+    const hasCommand = mentionsCommand(candidate.text);
+    const kind = input?.kind ?? (hasCommand ? "procedure" : "preference");
+    if (input?.suggest && (candidate.style || kind !== "preference" || hasCommand)) return skipped("suggestion_not_applicable");
     const refs = [sourceRef(original, original.item.text)];
     if (retry) refs.push(sourceRef(user, user.item.text));
     if (candidate.repeated) {
@@ -313,7 +324,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       if (!earlier || !isUser(earlier)) return skipped("no_earlier_request");
       refs.push(sourceRef(earlier, earlier.item.text));
     }
-    if (!candidate.style && kind === "preference" && !mentionsCommand) {
+    if (!candidate.style && kind === "preference" && !hasCommand) {
       const turnKey = JSON.stringify([agent.id, user.turnId]);
       if (!input && handledDirectiveTurns.has(turnKey)) return { status: "duplicate" as const };
       const submitted = input?.text.trim();
@@ -322,7 +333,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       const refined = Boolean(input) && !isExactOriginal && normalized(proposedText) !== normalized(candidate.text);
       if (input) {
         if (!input.suggest && refined) return skipped("suggest_required");
-        if (/`|\b(?:npm|pnpm|yarn|pytest|node --test)\b/i.test(proposedText)) return skipped("procedure_required");
+        if (mentionsCommand(proposedText)) return skipped("procedure_required");
         if (!validDirectiveText(proposedText)) return skipped("suggestion_filtered");
       }
       const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, directiveKind: "preference", agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
@@ -337,7 +348,7 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       const verified = verification(turn, user, candidate.text, snapshot.cwd);
       if (!verified) return skipped("unverified_procedure");
       refs.push(verified);
-    } else if (mentionsCommand) return skipped("procedure_required");
+    } else if (hasCommand) return skipped("procedure_required");
     const source = JSON.stringify({ format: "paseo-smem-auto", version: 1, agentId: agent.id, epoch: page.epoch, projection: page.projection, refs, savedId: randomUUID() });
     const result = candidate.style
       ? memory.learnStyle(suggestion(candidate.text, target), scope, source)
@@ -362,7 +373,8 @@ export function autoTools(memory: MemoryService, configPath: string, now: () => 
       const active = await currentInteraction(paseo, agent.id, agent.provider);
       const query = normalized(input.query ?? "");
       if (!active || signal.aborted || !readAutoSettings(configPath).use || (input.query !== undefined && (query.length < 2 || !safeText(query)))) return empty;
-      return { structuredContent: { collection: "automatic", memories: memory.lookupAuto(active.context.serverId, active.local, query, active.context.workspaceId) } };
+      const usage = { hostId: active.context.serverId, agentId: agent.id, turnId: active.user.turnId, now: now() };
+      return { structuredContent: { collection: "automatic", memories: memory.lookupAuto(active.context.serverId, active.local, query, active.context.workspaceId, usage) } };
     },
   });
   const learnAfterTurn = async (agent: Parameters<typeof learnFromInteraction>[0], paseo: Paseo, signal: AbortSignal, turnId: string) =>

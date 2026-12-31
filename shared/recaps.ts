@@ -11,6 +11,7 @@ export type RecapRetentionDays = z.infer<typeof recapRetentionDaysSchema>;
 export const recapSettingsSchema = z.object({
   enabled: z.boolean(),
   autoOnArchive: z.boolean(),
+  startupIndex: z.boolean(),
   retentionDays: recapRetentionDaysSchema,
   customModel: z.boolean(),
   provider: z.string().max(120),
@@ -20,9 +21,13 @@ export const recapSettingsSchema = z.object({
 }).strict();
 export type RecapSettings = z.output<typeof recapSettingsSchema>;
 
+// Everything that decides how the chosen CLI model runs.
+export const recapModelKeys = ["customModel", "provider", "model", "disableThinking", "thinkingOptionId"] as const;
+
 export const defaultRecapSettings: RecapSettings = {
   enabled: false,
   autoOnArchive: false,
+  startupIndex: false,
   retentionDays: 60,
   customModel: false,
   provider: "",

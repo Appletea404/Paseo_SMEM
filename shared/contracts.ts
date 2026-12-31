@@ -31,6 +31,10 @@ export const getProposal = defineRpc({ name: "memory.proposal", input: z.object(
 export const setDatabase = defineRpc({ name: "memory.database", input: z.object({ path: z.string().trim().min(1) }), output: z.object({ configured: z.boolean() }) });
 export const autoSettingsSchema = z.object({ learn: z.boolean(), use: z.boolean() }).strict();
 export const autoSettings = defineRpc({ name: "memory.auto-settings", input: autoSettingsSchema.partial(), output: autoSettingsSchema });
+export const managementSettingsSchema = z.object({ chatEdits: z.boolean(), cleanup: z.boolean() }).strict();
+export type ManagementSettings = z.infer<typeof managementSettingsSchema>;
+export const defaultManagementSettings: ManagementSettings = { chatEdits: false, cleanup: false };
+export const managementSettings = defineRpc({ name: "memory.management-settings", input: managementSettingsSchema.partial(), output: managementSettingsSchema });
 export const triggerSchema = z.string().min(2).max(32).regex(/^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u);
 export const styleRulesSchema = z.object({
   triggers: z.array(triggerSchema).max(12).refine((values) =>
@@ -111,15 +115,16 @@ export const memoryPin = defineRpc({
   output: z.object({ status: z.enum(["pinned", "unpinned", "conflict", "not_found", "ineligible", "limit_reached"]) }),
 });
 const createText = memoryText.refine((value) => [...value.trim()].length <= 800);
+const targetScope = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("host") }).strict(),
+  z.object({ kind: z.literal("project"), id: z.string().trim().min(1) }).strict(),
+  z.object({ kind: z.literal("workspace"), id: z.string().trim().min(1) }).strict(),
+]);
 export const memoryCreate = defineRpc({
   name: "memory.create",
   input: z.object({
     generation: z.string().min(1),
-    scope: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("host") }).strict(),
-      z.object({ kind: z.literal("project"), id: z.string().trim().min(1) }).strict(),
-      z.object({ kind: z.literal("workspace"), id: z.string().trim().min(1) }).strict(),
-    ]),
+    scope: targetScope,
     text: createText,
     pin: z.boolean(),
   }).strict().refine((input) => !input.pin || input.scope.kind === "host", { message: "Only host memories can be pinned." }),
@@ -145,4 +150,77 @@ export const memorySuggestionResolve = defineRpc({
     z.object({ action: z.enum(["dismiss", "mute"]), generation: z.string().min(1), suggestionId: z.string().uuid(), revision: z.number().int().positive() }).strict(),
   ]),
   output: z.object({ status: z.enum(["saved", "duplicate", "dismissed", "muted", "conflict", "not_found", "invalid", "expired", "overlap"]), overlap: styleOverlapSchema.optional() }),
+});
+export const memoryChangeInput = z.object({
+  action: z.enum(["forget", "revise"]),
+  query: z.string().trim().min(2).max(100).describe("A short keyword from the saved memory. Every word must match."),
+  text: z.string().trim().min(1).max(240).optional().describe("Required for revise: the complete new wording."),
+}).strict().refine((input) => (input.action === "revise") === (input.text !== undefined), { message: "Revise requires text, and forget does not accept it." });
+export const memoryChangeItem = { kind: "memory-change", version: 1, schema: z.object({ requestId: z.string().uuid() }).strict() } as const;
+const changePosition = z.number().int().min(0).max(4);
+export const memoryChangeView = z.object({
+  id: z.string().uuid(), revision: z.number().int().positive(), origin: z.enum(["chat", "cleanup"]),
+  kind: z.enum(["forget", "revise", "merge", "contradiction", "decay"]), status: z.enum(["pending", "applied", "dismissed", "expired"]),
+  proposedText: z.string(), reason: z.string(),
+  targets: z.array(z.object({
+    position: changePosition, collection: z.enum(["approved", "auto"]), available: z.boolean(), text: z.string(), sourceHash: z.string(),
+    scope: viewScopeSchema, category: z.string().nullable(), pinned: z.boolean(), leavesStartup: z.boolean(),
+  })),
+  revealed: z.array(z.string()),
+});
+export type MemoryChangeView = z.infer<typeof memoryChangeView>;
+export const memoryChange = defineRpc({
+  name: "memory.change",
+  input: z.object({ requestId: z.string().uuid(), remove: z.array(changePosition).max(5).optional() }).strict(),
+  output: z.object({ generation: z.string().nullable(), request: memoryChangeView.nullable() }),
+});
+const changeTarget = z.object({ position: changePosition, expectedText: z.string(), expectedSourceHash: z.string().min(1) }).strict();
+const changeRequest = { generation: z.string().min(1), requestId: z.string().uuid(), revision: z.number().int().positive() };
+export const memoryChangeResolve = defineRpc({
+  name: "memory.change.resolve",
+  input: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("apply"), ...changeRequest, remove: z.array(changeTarget).max(5),
+      update: changeTarget.extend({ text: createText, overlapToken: overlapToken.optional() }).optional(),
+    }).strict(),
+    z.object({ action: z.literal("dismiss"), ...changeRequest }).strict(),
+  ]),
+  output: z.object({
+    status: z.enum(["applied", "dismissed", "expired", "conflict", "not_found", "invalid", "duplicate", "overlap"]),
+    overlap: styleOverlapSchema.optional(), unpinned: z.boolean().optional(), revealed: z.array(z.string()).optional(),
+  }),
+});
+export type MemoryChangeResolution = z.output<typeof memoryChangeResolve.input>;
+const excludedCounts = z.object({ unowned: countSchema, sensitive: countSchema, unsupported: countSchema, overBudget: countSchema });
+export const memoryCleanupState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("idle") }),
+  z.object({ state: z.literal("running"), jobId: z.string() }),
+  z.object({
+    state: z.literal("done"), jobId: z.string(), decay: countSchema, ai: countSchema, excluded: excludedCounts,
+    aiError: z.string().nullable(), cleanupError: z.string().nullable(),
+  }),
+  z.object({ state: z.literal("error"), error: z.string() }),
+]);
+export type MemoryCleanupState = z.output<typeof memoryCleanupState>;
+export const memoryCleanup = defineRpc({
+  name: "memory.cleanup",
+  input: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("start"), generation: z.string().min(1), scope: targetScope,
+      helper: z.object({ projectId: z.string().trim().min(1) }).strict().nullable(), language: z.enum(["ko", "en"]).optional(),
+    }).strict(),
+    z.object({ action: z.literal("status") }).strict(),
+    z.object({ action: z.literal("cancel"), jobId: z.string().min(1).max(200) }).strict(),
+  ]),
+  output: memoryCleanupState,
+});
+export type MemoryCleanupInput = z.output<typeof memoryCleanup.input>;
+export const memoryCleanupList = defineRpc({
+  name: "memory.cleanup.list",
+  input: z.object({ scope: targetScope }).strict(),
+  // Counts proposals waiting in other scopes too, so that none of them is overlooked.
+  output: z.object({
+    generation: z.string().nullable(), total: countSchema, requestIds: z.array(z.string().uuid()),
+    others: z.array(z.object({ scope: viewScopeSchema, count: countSchema })),
+  }),
 });

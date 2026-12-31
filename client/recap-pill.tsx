@@ -15,7 +15,7 @@ import { ActionButton, Badge, Banner, Field, font, Row } from "./controls.tsx";
 const ko = {
   label: "요약 후 보관",
   heading: "작업 맥락 요약 및 보관",
-  subtitle: "기존 장기기억과 분리된 프로젝트 작업 요약에 저장합니다. 새 대화 시작 시 자동 주입되지 않으며 필요할 때만 검색됩니다.",
+  subtitle: "기존 장기기억과 분리된 프로젝트 작업 요약에 저장합니다. 요약 내용은 새 대화에 자동 주입되지 않으며 필요할 때만 검색됩니다. 설정에서 켠 경우에만 최근 제목이 새 대화에 표시됩니다.",
   loading: "대화에서 초안을 추출하는 중입니다…",
   titleLabel: "제목",
   titlePlaceholder: "작업 제목 (120자 이하)",
@@ -55,7 +55,7 @@ const ko = {
 const en: typeof ko = {
   label: "Recap & Archive",
   heading: "Session recap & archive",
-  subtitle: "Saved separately from standing memories. Recaps are never injected automatically and are only searched on demand.",
+  subtitle: "Saved separately from standing memories. Recap contents are never injected automatically and are only searched on demand. New conversations see recent titles only if you turn that on in Settings.",
   loading: "Extracting a draft from this conversation…",
   titleLabel: "Title",
   titlePlaceholder: "Session title (up to 120 characters)",

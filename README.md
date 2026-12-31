@@ -65,11 +65,30 @@ When a new style overlaps an existing one, the saved style stays in effect until
 
 ![Shared Memory & Agents — Rules settings](images/memory-rules.png)
 
+## Change memories in chat (Opt-in)
+
+Turn on **Rules → Memory edit and delete cards in chat**, then open or reload a conversation. When you directly ask to change or delete a saved memory, the agent posts a confirmation card. Nothing changes until you confirm it.
+
+- Name the memory as something saved, for example `Delete the saved preference about test names.` or `Change the saved preference about test names to "Include the failing test name."` Questions, negations, quoted text and requests that mix changing and deleting are ignored.
+- If two to five memories match, select the ones you mean on the card. With more matches, use a more specific word. The agent sees only the number of matches, not the stored text.
+- Each turn can post one card, up to five cards can wait on a host, and a card expires after seven days.
+- **Deleting removes the entry from active memories.** It does not erase conversation history, past approval records, backups, or text already sent to running conversations. The card tells you when an earlier style comes back into use or a pin is removed.
+
+## Memory cleanup (Opt-in)
+
+Turn on **Memories → Memory cleanup (Opt-in)**, choose one scope, and select **Start cleanup**. It never runs on its own, and every suggestion needs its own confirmation.
+
+- **Unused memories (local):** Finds entries last used over 90 days ago that also went unused on at least 30 later days when agents looked up other memories. Pinned memories, styles, and entries currently sent at startup are left alone. Counting starts when you install this version, so older entries are not suggested right away. One run adds up to 20 of these suggestions.
+- **Duplicates and contradictions (AI):** Runs only if you choose a project for AI. **The text of up to 60 memories in the scope (24,000 characters including instructions) is sent to the subscription CLI chosen in Recaps** and uses your subscription quota. Internal IDs and sources are not sent. Entries that look sensitive or exceed 320 characters, styles, and procedures are excluded and counted on screen. Recaps can stay off, but a custom CLI model must be selected.
+- Approved project and workspace memories are included only when their record shows that they came from this host. Entries added in Settings do not have that record and are counted as excluded.
+- A suggestion you decline is not repeated for 90 days unless a memory in it changes. Suggestions expire after seven days.
+
 ## Session recaps (Opt-in)
 
 You can save **work-context recaps for selected conversations** in a table separate from standing memories. This feature is off by default and activates only when you turn it on in the **Recaps** tab.
 
-- **Minimal token and latency impact:** Session recaps are never injected automatically into a new conversation’s system prompt. Agents retrieve up to five matching recaps for the current project (or workspace when there is no project) only on demand via `memory_recap_lookup`.
+- **Minimal token and latency impact:** Recap contents are never injected automatically into a new conversation’s system prompt. Agents retrieve up to five matching recaps for the current project (or workspace when there is no project) only on demand via `memory_recap_lookup`.
+- **Recent titles in new conversations (opt-in, off by default):** Turn on **Show recent recap titles in new conversations** to give each new top-level conversation in a project up to five recent recap titles, at most 60 characters each and 400 in total. These limits count characters, not model tokens. Summaries, file names, and sources are not included. While this is off, or when a conversation has no project, nothing is added.
 - **Two ways to save:**
   - Select **Recap & Archive** above the composer to generate an editable draft with zero extra LLM calls (from recent requests, touched files, and the latest outcome), then choose **Save & Archive** or **Save only**.
   - Select **Generate with AI** in the popover to run a tool-restricted background helper via a subscription CLI already signed into Paseo (`Claude`, `Codex`, `OMP`, `Antigravity`) with no separate API key (custom CLI model and minimal thinking can be configured in Settings), or run `/recap` to ask the active agent directly. AI generation works only for conversations that belong to a project, and only with providers whose tool permissions can be restricted. Other providers are marked as unsupported in Settings.
@@ -120,6 +139,8 @@ The daemon remembers the database path in `paseo-smem.json` under `PASEO_HOME` (
 
 Keep the database and its `-wal` and `-shm` files out of version control. Anyone with access to these settings can change shared entries. Avoid storing secrets. Reused text can be included in a provider’s context.
 
+The database also records how many times an agent received each memory or recap from a search, and when it last did. Search terms are not stored. These counts affect search ranking and the check for unused memories. Text sent at startup and entries viewed in Settings are not counted.
+
 In **Memories**, filter by kind and scope, then search, edit, or delete entries. Every search word must match. The panel shows the total and up to 50 recent matches. Editing a conversation-approved entry removes its startup eligibility. Deleting a memory removes its pin and preserves past confirmation records. A later request can teach the same automatic memory again.
 
 </details>
@@ -133,7 +154,8 @@ The plugin checks eligible completed turns without making an extra model call. R
 | --- | --- |
 | `memory_auto_lookup` | Returns up to five active automatic memories. Omit the query for recent entries or use a short keyword. |
 | `memory_auto_learn` | Checks the user’s directive against the current turn. An agent can use `suggest: true` to refine an explicit general preference or a repeated preference phrased differently into an editable confirmation card. |
-| `memory_lookup` | Searches approved memories in the requested host, project, or current workspace scopes. Returns 20 by default, up to 50. |
+| `memory_lookup` | Searches approved memories in the requested host, project, or current workspace scopes. Returns 20 by default, up to 50. Without a query, the newest come first. With a query, phrase matches come first, followed by recently used entries, and the newest matches stay near the top. |
+| `memory_change_request` | When **Memory edit and delete cards in chat** is enabled and the user directly asks, posts a card to change or delete matching memories. Returns only a status and the number of matches. |
 | `memory_propose` | After a correction or explicit request, Claude Code and Codex can propose a memory for review through native questions. |
 | `memory_recap_lookup` | When **Session recaps** is enabled, searches up to five saved recaps for the current project or workspace on demand. |
 | `memory_recap_save` | When **Session recaps** is enabled and explicitly requested (such as `/recap`), saves a concise work-context recap for the current conversation. |

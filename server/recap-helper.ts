@@ -396,6 +396,7 @@ export interface RecapSummarizerDeps {
   deleteHelper?: (agentId: string) => Promise<void>;
   timeoutMs?: number;
   resultTtlMs?: number;
+  cleanupTimeoutMs?: number;
 }
 
 interface RecapJob {
@@ -410,6 +411,25 @@ type Source = Awaited<ReturnType<typeof session>> & Pick<Awaited<ReturnType<type
 type LastUserAt = number | null | undefined;
 type ExpectedSource = Pick<Source, "context" | "provider" | "model"> & { lastUserAt: LastUserAt };
 type RecapTarget = { agentId: string; archivedAt?: string; check?: (source: Source, lastUserAt?: LastUserAt) => void };
+
+export interface HelperTask<T> {
+  projectId: string;
+  provider: string;
+  model: string;
+  systemPrompt: string;
+  prompt: string;
+  title: string;
+  // Runs right before the prompt is sent. Throwing stops the task.
+  beforeSend(): void | Promise<void>;
+  parse(output: string): T;
+}
+export type RunHelperTask = <T>(task: HelperTask<T>, paseo: Paseo, signal: AbortSignal) => Promise<{ value: T; cleanupError: string | null }>;
+type HelperRun<T> = HelperTask<T> & {
+  sourceWorkspaceId?: string;
+  workspaceTitle: string;
+  restrictions: Extract<HelperRestrictions, { supported: true }>;
+  thinkingOptionId: string | undefined;
+};
 
 export interface ArchivedRecapJob {
   agentId: string;
@@ -426,12 +446,15 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
   // The running job stays first until it ends, so the same archive event cannot be queued twice.
   const archived: ArchivedRecapJob[] = [];
   let archivedController: RecapJob["controller"] | undefined;
+  const tasks = new Set<RecapJob["controller"]>();
   let draining = false;
   let disposed = false;
   // Resources that finish being created after their job ended. They no longer hold a job slot.
   const reclaiming = new Set<Promise<void>>();
   const deleteHelper = deps.deleteHelper ?? defaultDeleteHelper;
   const timeoutMs = deps.timeoutMs ?? JOB_TIMEOUT_MS;
+  const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
+  const shutdown: RecapJob["controller"] = new AbortController();
 
   async function openSource(target: RecapTarget, paseo: Paseo, lastUserAt?: LastUserAt): Promise<Source> {
     const opened = await (target.archivedAt ? archivedSession(paseo, target.agentId, target.archivedAt) : session(paseo, target.agentId));
@@ -453,15 +476,8 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
     return latest;
   }
 
-  async function prepare(target: RecapTarget, paseo: Paseo, signal: JobSignal, language?: "ko" | "en") {
-    const opened = await openSource(target, paseo);
-    const { config, provider, model, handle: source, context, agent: original } = opened;
-    if (!context.projectId) throw new Error("AI recaps are available only for conversations that belong to a project.");
-    if (config.customModel && (!config.provider || !config.model)) {
-      throw new Error("Choose a subscription CLI provider and model in Recaps settings first.");
-    }
-    if (!provider || !model) throw new Error("No CLI provider or model is configured for this conversation.");
-
+  // A chosen model comes from settings, so it must be selectable. Otherwise it is the conversation's own model.
+  async function resolveModel(paseo: Paseo, config: RecapSettings, provider: string, model: string, chosen: boolean, currentThinking?: string) {
     const providers = await paseo.providers.snapshot();
     const providerEntry = providers.entries.find((entry) => entry.provider === provider && entry.enabled && entry.status === "ready");
     if (!providerEntry) throw new Error(`Provider "${provider}" is unavailable.`);
@@ -471,17 +487,15 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       throw new Error(`Provider "${provider}" cannot run in restricted helper mode. Choose another CLI provider in Recaps settings.`);
     }
 
-    let thinkingOptionId = config.customModel
-      ? config.thinkingOptionId || undefined
-      : original.effectiveThinkingOptionId ?? original.thinkingOptionId ?? undefined;
-    if (config.customModel || config.disableThinking) {
+    let thinkingOptionId = chosen ? config.thinkingOptionId || undefined : currentThinking;
+    if (chosen || config.disableThinking) {
       const catalog = await paseo.providers.listModels(provider);
       if (catalog.error || !catalog.models) {
         throw new Error(`Could not load the models of "${provider}": ${catalog.error || "the provider did not return a model catalog"}.`);
       }
       const selected = catalog.models.find((entry) => entry.id === model);
       // A conversation may run on a hidden alias, but a saved choice must still be selectable.
-      if (!selected || (config.customModel && selected.isSelectable === false)) {
+      if (!selected || (chosen && selected.isSelectable === false)) {
         throw new Error(`Model "${provider}/${model}" is not in the list of selectable models. Choose another model in Recaps settings.`);
       }
       if (config.disableThinking) {
@@ -493,6 +507,20 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
         throw new Error(`Thinking level "${thinkingOptionId}" is not available for "${provider}/${model}". Choose another level in Recaps settings.`);
       }
     }
+    return { restrictions, thinkingOptionId };
+  }
+
+  async function prepare(target: RecapTarget, paseo: Paseo, signal: JobSignal, language?: "ko" | "en") {
+    const opened = await openSource(target, paseo);
+    const { config, provider, model, handle: source, context, agent: original } = opened;
+    if (!context.projectId) throw new Error("AI recaps are available only for conversations that belong to a project.");
+    if (config.customModel && (!config.provider || !config.model)) {
+      throw new Error("Choose a subscription CLI provider and model in Recaps settings first.");
+    }
+    if (!provider || !model) throw new Error("No CLI provider or model is configured for this conversation.");
+
+    const { restrictions, thinkingOptionId } = await resolveModel(paseo, config, provider, model, config.customModel,
+      original.effectiveThinkingOptionId ?? original.thinkingOptionId ?? undefined);
 
     const [first, recent, tail] = await Promise.all([
       readConversationRounds(source.timeline, "after", 1, deps.redact, signal),
@@ -527,17 +555,24 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
   }
 
   async function cleanUp(workspace: HelperWorkspace, helper: AgentHandle | undefined) {
-    const problems: string[] = [];
-    try {
-      const { archivedAt, error } = await untilAborted(workspace.archive(), Signals.timeout(CLEANUP_TIMEOUT_MS));
-      if (error || !archivedAt) problems.push(`Could not archive the temporary workspace: ${error || "not archived"}.`);
-    } catch (error) {
-      problems.push(`Could not archive the temporary workspace: ${errorText(error)}.`);
+    async function archive(limit: JobSignal) {
+      try {
+        const { archivedAt, error } = await untilAborted(workspace.archive(), limit);
+        return error || !archivedAt ? `Could not archive the temporary workspace: ${error || "not archived"}.` : undefined;
+      } catch (error) {
+        return `Could not archive the temporary workspace: ${errorText(error)}.`;
+      }
     }
+    let archiveProblem = await archive(Signals.timeout(cleanupTimeoutMs));
+    let deleteProblem: string | undefined;
     if (helper) {
-      try { await deleteHelper(helper.id); }
-      catch (error) { problems.push(`Could not delete the recap helper: ${errorText(error)}.`); }
+      try {
+        await deleteHelper(helper.id);
+        // The helper itself may have been what kept the workspace from being archived, even until the first time limit.
+        if (archiveProblem && !disposed) archiveProblem = await archive(Signals.any([shutdown.signal, Signals.timeout(cleanupTimeoutMs)]));
+      } catch (error) { deleteProblem = `Could not delete the recap helper: ${errorText(error)}.`; }
     }
+    const problems = [archiveProblem, deleteProblem].filter(Boolean);
     if (problems.length === 0) return null;
     console.warn(`[paseo-smem] recap helper cleanup incomplete (workspace ${workspace.id}${helper ? `, agent ${helper.id}` : ""})`);
     return problems.join(" ");
@@ -554,6 +589,55 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
     }
   }
 
+  async function runHelper<T>(task: HelperRun<T>, paseo: Paseo, signal: JobSignal): Promise<{ value: T; cleanupError: string | null }> {
+    const { projectId, sourceWorkspaceId, provider, model, restrictions, thinkingOptionId, title } = task;
+    // Use a neutral background workspace so project instructions do not bloat the helper.
+    await mkdir(deps.helperDirectory, { recursive: true });
+    signal.throwIfAborted();
+    const workspace = await createWithin(paseo.workspaces.create({
+      source: { kind: "directory", path: deps.helperDirectory, projectId },
+      background: true,
+      title: task.workspaceTitle,
+    } as Parameters<Paseo["workspaces"]["create"]>[0]), signal,
+    async (late) => { if (late.id !== sourceWorkspaceId) await cleanUp(late, undefined); });
+    if (workspace.id === sourceWorkspaceId) throw new Error("Could not create a separate workspace for the recap helper.");
+
+    let helper: AgentHandle | undefined;
+    let done: { value: T } | undefined;
+    let failure: unknown;
+    try {
+      signal.throwIfAborted();
+      helper = await createWithin(workspace.agents.create({
+        config: {
+          provider: `${provider}/${model}`,
+          systemPrompt: task.systemPrompt,
+          ...restrictedHelperConfig(restrictions),
+          ...(thinkingOptionId ? { thinkingOptionId } : {}),
+        },
+        background: true,
+        title,
+        labels: { "smem-auto": "off", [RECAP_HELPER_LABEL]: RECAP_HELPER_PURPOSE },
+      }), signal, (late) => cleanUp(workspace, late));
+      // The user may have changed settings or moved the conversation while the helper was created.
+      await untilAborted(Promise.resolve(task.beforeSend()), signal);
+      signal.throwIfAborted();
+
+      const result = await untilAborted(runRestrictedHelper(helper, task.prompt, timeoutMs), signal);
+      if (result.status !== "idle") throw new Error(result.error || `${title} ended with status: ${result.status}.`);
+      done = { value: task.parse(result.lastMessage ?? "") };
+    } catch (error) {
+      failure = error;
+    }
+    const cleanupError = await cleanUp(workspace, helper);
+    if (!done) throw new Error([errorText(failure), cleanupError].filter(Boolean).join(" "));
+    return { ...done, cleanupError };
+  }
+
+  async function runChosenModel<T>(task: HelperTask<T>, paseo: Paseo, signal: JobSignal) {
+    const resolved = await untilAborted(resolveModel(paseo, deps.readSettings(), task.provider, task.model, true), signal);
+    return runHelper({ ...task, ...resolved, workspaceTitle: task.title }, paseo, signal);
+  }
+
   async function summarize(
     target: RecapTarget,
     paseo: Paseo,
@@ -563,48 +647,12 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
     const { expected, context, projectId, provider, model, restrictions, thinkingOptionId, files, prompt, fallbackTitle } =
       await untilAborted(prepare(target, paseo, signal, language), signal);
 
-    // Use a neutral background workspace so project instructions do not bloat the helper.
-    await mkdir(deps.helperDirectory, { recursive: true });
-    signal.throwIfAborted();
-    const workspace = await createWithin(paseo.workspaces.create({
-      source: { kind: "directory", path: deps.helperDirectory, projectId },
-      background: true,
-      title: "Session recap helper",
-    } as Parameters<Paseo["workspaces"]["create"]>[0]), signal,
-    async (late) => { if (late.id !== context.workspaceId) await cleanUp(late, undefined); });
-    if (workspace.id === context.workspaceId) throw new Error("Could not create a separate workspace for the recap helper.");
-
-    let helper: AgentHandle | undefined;
-    let recap: { title: string; summary: string } | undefined;
-    let failure: unknown;
-    try {
-      signal.throwIfAborted();
-      helper = await createWithin(workspace.agents.create({
-        config: {
-          provider: `${provider}/${model}`,
-          systemPrompt: SYSTEM_PROMPT,
-          ...restrictedHelperConfig(restrictions),
-          ...(thinkingOptionId ? { thinkingOptionId } : {}),
-        },
-        background: true,
-        title: "Session recap generator",
-        labels: { "smem-auto": "off", [RECAP_HELPER_LABEL]: RECAP_HELPER_PURPOSE },
-      }), signal, (late) => cleanUp(workspace, late));
-      // The user may have changed settings or moved the conversation while the helper was created.
-      await untilAborted(confirmSource(target, paseo, expected), signal);
-      signal.throwIfAborted();
-
-      const result = await untilAborted(runRestrictedHelper(helper, prompt, timeoutMs), signal);
-      if (result.status !== "idle") {
-        throw new Error(result.error || `Recap generation ended with status: ${result.status}.`);
-      }
-      recap = parseRecapOutput(result.lastMessage ?? "", fallbackTitle, deps.redact);
-    } catch (error) {
-      failure = error;
-    }
-    const cleanupError = await cleanUp(workspace, helper);
-    if (!recap) throw new Error([errorText(failure), cleanupError].filter(Boolean).join(" "));
-
+    const { value: recap, cleanupError } = await runHelper({
+      projectId, sourceWorkspaceId: context.workspaceId, provider, model, restrictions, thinkingOptionId,
+      systemPrompt: SYSTEM_PROMPT, prompt, workspaceTitle: "Session recap helper", title: "Session recap generator",
+      beforeSend: async () => { await confirmSource(target, paseo, expected); },
+      parse: (output) => parseRecapOutput(output, fallbackTitle, deps.redact),
+    }, paseo, signal);
     return { recap: { state: "done", title: recap.title, summary: recap.summary, files, provider, model, cleanupError }, expected };
   }
 
@@ -686,6 +734,18 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       jobs.delete(agentId);
       return { state: "idle" };
     },
+    // Other one-off work for the chosen CLI model. It shares the job slots, but not the recap switch or the recap jobs.
+    async runTask<T>(task: HelperTask<T>, paseo: Paseo, signal: AbortSignal) {
+      if (disposed) throw new Error("The plugin is shutting down.");
+      if (active.size >= MAX_RUNNING_JOBS) throw new Error("Other AI jobs are still running. Try again when they finish.");
+      const controller: RecapJob["controller"] = new AbortController();
+      tasks.add(controller);
+      const work = runChosenModel(task, paseo, Signals.any([signal, controller.signal, Signals.timeout(timeoutMs)]));
+      // The archive queue waits on these promises, so a failed task must not reject here.
+      const slot = work.then(() => {}, () => {}).finally(() => { active.delete(slot); tasks.delete(controller); });
+      active.add(slot);
+      return work;
+    },
     // Keeps the job so its next status request reports why it stopped.
     cancelAll() {
       for (const { controller } of jobs.values()) controller.abort(new Error("Recap settings changed. Generate the recap again."));
@@ -694,11 +754,14 @@ export function createRecapSummarizer(deps: RecapSummarizerDeps) {
       disposed = true;
       cancelArchived();
       for (const { controller } of jobs.values()) controller.abort();
+      for (const controller of tasks) controller.abort();
       jobs.clear();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const limit = new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS); });
       await Promise.race([Promise.allSettled(active).then(() => Promise.allSettled(reclaiming)), limit]);
       clearTimeout(timer);
+      // A second archive attempt that began before the shutdown must not outlast it.
+      shutdown.abort(new Error("The plugin is shutting down."));
     },
   };
 }

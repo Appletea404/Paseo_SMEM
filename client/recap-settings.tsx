@@ -17,15 +17,17 @@ type ScopeFilter = "all" | "project" | "workspace";
 const ko = {
   settingsTitle: "작업 요약 (Opt-in)",
   enabledTitle: "작업 요약 사용",
-  enabledHint: "대화창 위에 ‘요약 후 보관’ 버튼과 /recap 명령을 표시하고, 필요할 때 과거 맥락을 찾는 memory_recap_lookup 도구를 연결합니다. 기존 장기기억과 분리되며 새 대화 시작 시 자동 주입되지 않습니다.",
+  enabledHint: "대화창 위에 ‘요약 후 보관’ 버튼과 /recap 명령을 표시하고, 필요할 때 과거 맥락을 찾는 memory_recap_lookup 도구를 연결합니다. 기존 장기기억과 분리되며, 아래에서 최근 제목 표시를 켜지 않으면 새 대화에 아무것도 자동 주입되지 않습니다.",
   autoTitle: "아카이브 시 자동 요약",
   autoHint: "대화를 보관(아카이브)하면 백그라운드에서 AI 요약을 만들어 저장합니다. 보관할 때마다 구독제 CLI 사용량이 소모되며, 대화 내용이 요약을 위해 선택한 CLI로 전송됩니다. 프로젝트에 속한 대화만 지원합니다.",
+  indexTitle: "새 대화에 최근 요약 제목 표시",
+  indexHint: "프로젝트의 새 대화를 시작할 때 최근 작업 요약 제목을 최대 5개(전체 400자 이내) 알려 줍니다. 본문과 파일명은 전달하지 않으며, 400자는 글자 수 기준이고 토큰 수가 아닙니다.",
   retentionTitle: "자동 보관 기간",
   retentionHint: "오래된 작업 맥락이 쌓이지 않도록 기간이 지난 요약은 조회에서 숨기고 다음 저장 때 삭제합니다.",
   days: (n: number) => `${n}일`,
-  cliTitle: "AI 요약 CLI 모델 (구독제)",
+  cliTitle: "AI 요약 / 기억 정리 CLI 모델 (구독제)",
   customModelTitle: "별도 CLI 모델 지정",
-  customModelHint: "별도 API Key 없이 Paseo에 로그인된 구독제 CLI(Claude, Codex, OMP, Antigravity 등)를 도구 권한을 제한한 백그라운드 helper로 1회 실행해 요약합니다. 끄면 현재 대화와 같은 모델을 사용합니다.",
+  customModelHint: "별도 API Key 없이 Paseo에 로그인된 구독제 CLI(Claude, Codex, OMP, Antigravity 등)를 도구 권한을 제한한 백그라운드 helper로 1회 실행해 요약합니다. 끄면 현재 대화와 같은 모델을 사용합니다. 기억 정리의 AI 검토는 작업 요약이 꺼져 있어도 여기서 지정한 모델이 필요합니다.",
   disableThinkingTitle: "Thinking 최소화",
   disableThinkingHint: "켜면 선택한 모델의 가장 낮은 thinking 단계를 사용해 요약 속도를 높이고 구독 사용량을 줄입니다.",
   providerLabel: "CLI Provider",
@@ -73,15 +75,17 @@ const ko = {
 const en: typeof ko = {
   settingsTitle: "Session recaps (Opt-in)",
   enabledTitle: "Enable session recaps",
-  enabledHint: "Shows Recap & Archive above the composer, enables /recap, and attaches memory_recap_lookup for on-demand context lookup. Stored separately from standing memories and never injected at startup.",
+  enabledHint: "Shows Recap & Archive above the composer, enables /recap, and attaches memory_recap_lookup for on-demand context lookup. Stored separately from standing memories. Nothing is injected at startup unless you turn on recent titles below.",
   autoTitle: "Recap automatically on archive",
   autoHint: "Creates and saves an AI recap in the background when you archive a conversation. Each archive uses your CLI subscription quota and sends the conversation to the selected CLI for summarizing. Only conversations that belong to a project are supported.",
+  indexTitle: "Show recent recap titles in new conversations",
+  indexHint: "New conversations in a project receive up to five recent recap titles (400 characters in total). Summaries and file names are not included. The limit counts characters, not tokens.",
   retentionTitle: "Retention period",
   retentionHint: "Older session recaps are hidden from lookup and deleted on the next save so stale context does not accumulate.",
   days: (n) => `${n}d`,
-  cliTitle: "AI recap CLI model (subscription)",
+  cliTitle: "AI recap / memory cleanup CLI model (subscription)",
   customModelTitle: "Use a custom CLI model",
-  customModelHint: "Runs a tool-restricted background helper using a subscription CLI already signed into Paseo (Claude, Codex, OMP, Antigravity) with no extra API key. When off, uses the current conversation’s model.",
+  customModelHint: "Runs a tool-restricted background helper using a subscription CLI already signed into Paseo (Claude, Codex, OMP, Antigravity) with no extra API key. When off, uses the current conversation’s model. The AI review in Memory cleanup needs a model chosen here, even while recaps are off.",
   disableThinkingTitle: "Minimize thinking",
   disableThinkingHint: "Uses the model’s lowest thinking level for faster recaps and lower quota usage.",
   providerLabel: "CLI Provider",
@@ -272,6 +276,9 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
         <SwitchRow theme={theme} compact={compact} title={t.autoTitle} description={t.autoHint}
           value={config.autoOnArchive} disabled={savingConfig || !config.enabled}
           onToggle={() => void updateConfig({ autoOnArchive: !config.autoOnArchive })} />
+        <SwitchRow theme={theme} compact={compact} title={t.indexTitle} description={t.indexHint}
+          value={config.startupIndex} disabled={savingConfig || !config.enabled}
+          onToggle={() => void updateConfig({ startupIndex: !config.startupIndex })} />
         <SettingRow theme={theme} compact={compact} title={t.retentionTitle} description={t.retentionHint}
           control={<Segmented<`${RecapRetentionDays}`> theme={theme} value={`${config.retentionDays}`} disabled={savingConfig}
             options={([30, 60, 90] as const).map((days) => ({ value: `${days}` as `${RecapRetentionDays}`, label: t.days(days) }))}
@@ -283,15 +290,15 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
       trailing={<ActionButton theme={theme} variant="subtle" size="sm" label={t.refresh} disabled={loadingCatalog || !config.customModel}
         onPress={() => void loadCatalog(config.provider, () => paseo.providers.refresh(config.provider ? { providers: [config.provider] } : undefined))} />}>
       <SwitchRow theme={theme} compact={compact} title={t.customModelTitle} description={t.customModelHint}
-        value={config.customModel} disabled={savingConfig || !config.enabled}
+        value={config.customModel} disabled={savingConfig}
         onToggle={() => void updateConfig({ customModel: !config.customModel })} />
       <SwitchRow theme={theme} compact={compact} title={t.disableThinkingTitle} description={t.disableThinkingHint}
-        value={config.disableThinking} disabled={savingConfig || !config.enabled}
+        value={config.disableThinking} disabled={savingConfig}
         onToggle={() => void updateConfig({ disableThinking: !config.disableThinking })} />
       {config.customModel && <>
         <SettingRow theme={theme} compact={compact} title={t.providerLabel}>
           {(config.provider || Boolean(catalog?.providers.length)) && <OptionPicker theme={theme} title={t.providerLabel} labels={t.picker}
-            value={config.provider} disabled={savingConfig || !config.enabled || !catalog?.providers.length}
+            value={config.provider} disabled={savingConfig || !catalog?.providers.length}
             options={(catalog?.providers ?? []).map((providerId) => {
               const unsupported = catalog?.unsupportedProviders.includes(providerId);
               const label = catalog?.providerLabels[providerId] || providerId;
@@ -308,7 +315,7 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
         </SettingRow>
         {config.provider ? <SettingRow theme={theme} compact={compact} title={t.modelLabel}>
           <OptionPicker theme={theme} title={t.modelLabel} labels={t.picker}
-            value={config.model} disabled={savingConfig || !config.enabled || loadingCatalog || !catalog?.models.length}
+            value={config.model} disabled={savingConfig || loadingCatalog || !catalog?.models.length}
             options={(catalog?.models ?? []).map((item) => ({ value: item.id, label: item.label, description: item.label === item.id ? undefined : item.id }))}
             onSelect={(model) => void updateConfig({
               model, thinkingOptionId: catalog?.models.find((item) => item.id === model)?.defaultThinkingOptionId ?? "",
@@ -319,7 +326,7 @@ export function RecapSettingsSection({ theme, compact, language, connected, proj
         </SettingRow> : undefined}
         {!config.disableThinking && config.model ? <SettingRow theme={theme} compact={compact} title={t.thinkingLabel}>
           <OptionPicker theme={theme} title={t.thinkingLabel} labels={t.picker}
-            value={config.thinkingOptionId} disabled={savingConfig || !config.enabled || loadingCatalog}
+            value={config.thinkingOptionId} disabled={savingConfig || loadingCatalog}
             options={[{ value: "", label: t.defaultThinking }, ...(selectedModel?.thinkingOptions ?? []).map((item) => ({ value: item.id, label: item.label }))]}
             onSelect={(thinkingOptionId) => void updateConfig({ thinkingOptionId })} />
           {missingThinking && <Banner theme={theme} tone="warning" text={t.missingThinking} />}

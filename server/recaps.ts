@@ -4,7 +4,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { parentAgentLabel } from "../shared/agents.ts";
 import {
-  defaultRecapSettings, recapDelete, recapDraft, recapLookupInput, recapModels, recapSave, recapSavedItem,
+  defaultRecapSettings, recapDelete, recapDraft, recapLookupInput, recapModelKeys, recapModels, recapSave, recapSavedItem,
   recapSaveToolInput, recapSearch, recapSettings, recapSettingsChanged, recapSummarize, RECAP_HELPER_LABEL, RECAP_HELPER_PURPOSE,
   RECAP_REQUEST_PREFIX, type RecapEntry, type RecapScope, type RecapSettings,
 } from "../shared/recaps.ts";
@@ -12,15 +12,19 @@ import { autoEligible, autoSessionEligible, currentInteraction, isChildSession }
 import { session } from "./context.ts";
 import { createRecapSummarizer, readRecapModelCatalog, recapHelperDirectory, type ArchivedRecapJob } from "./recap-helper.ts";
 import { readRuntimeConfig, writeRuntimeConfig } from "./runtime.ts";
+import { selectFound, USED_WINDOW_MS, type UsageContext, type UsageRecorder } from "./usage.ts";
 
 type Paseo = Parameters<typeof session>[0];
 type Handle = Awaited<ReturnType<typeof session>>["handle"];
 type TimelinePage = Awaited<ReturnType<Handle["timeline"]["refetch"]>>;
 type Entry = TimelinePage["entries"][number];
 type Agent = Awaited<ReturnType<typeof session>>["agent"];
-type DatabaseHandle = { db: DatabaseSync; generation: string };
+type DatabaseHandle = { db: DatabaseSync; generation: string; usage: UsageRecorder };
 
 const DAY_MS = 86_400_000;
+// Limits in characters, not model tokens.
+const MAX_INDEX_TITLE_CHARS = 60;
+const MAX_INDEX_CHARS = 400;
 const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\p{Zl}\p{Zp}]/gu;
 const PASEO_TAG = /<\/?paseo-(?:system|message)\b[^<>\n]*>?/gi;
 const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g;
@@ -34,7 +38,7 @@ const PATH_REST = String.raw`(?:${PATH_NAME}(?: ${PATH_NAME}){0,3}[\\/]+)*` +
 // Redaction and validation share this table. Order matters: Bearer tokens must be replaced before "token: ..." values.
 const SENSITIVE: readonly (readonly [pattern: RegExp, replacement: string])[] = [
   [/\bBearer\s+[\w.~+/=-]{12,}/gi, "Bearer [redacted]"],
-  [new RegExp(String.raw`(?:password|passwd|passphrase|secret|credentials?|private[ _-]?key|api[ _-]?key|access[ _-]?key|token)\\?["']?\s*[:=]\s*(?:${QUOTED}|\S+)`, "gi"), "[redacted]"],
+  [new RegExp(String.raw`(?:password|passwd|passphrase|pwd|secret|credentials?|private[ _-]?key|api[ _-]?key|access[ _-]?key|token)\\?["']?\s*[:=]\s*(?:${QUOTED}|\S+)`, "gi"), "[redacted]"],
   [new RegExp(String.raw`(?:비밀\s*번호|비번|패스워드|인증\s*(?:토큰|번호)|(?:개인|비밀|API)\s*키|주민\s*등록(?:\s*번호)?)\s*` +
     String.raw`(?:(?:\\?["']\s*)?[:=]\s*(?:${QUOTED}|\S+)|(?:은|는|이|가)\s*(?:${QUOTED})|(?=["'“‘][^"'”’\n]*\d)(?:${QUOTED})|(?:(?:은|는|이|가)\s*)?(?=[\x21-\x7e]*\d)[\x21-\x7e]{4,})`, "gi"), "[redacted]"],
   [/\b\d{6}-[1-8]\d{6}\b/g, "[redacted]"],
@@ -166,6 +170,14 @@ function cleanFiles(files: readonly string[] | undefined, cwd: string | null) {
 function compactLine(text: string, max: number) {
   const single = redactRecapText(text).replace(/\s+/g, " ").trim();
   return single.length > max ? `${single.slice(0, max - 1).trimEnd()}…` : single;
+}
+
+// Titles go into a new conversation unasked, so nothing in them may look like markup or start a new line.
+function indexTitle(title: string) {
+  const line = title.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/[\p{C}\p{Zl}\p{Zp}]/gu, " ");
+  const plain = line.replace(/[<>`]/g, " ").replace(/\s+/g, " ").trim();
+  const short = [...plain].slice(0, MAX_INDEX_TITLE_CHARS).join("").trim();
+  return [line, plain, short].every(safeRecapText) ? short : undefined;
 }
 
 function parseFiles(value: SQLOutputValue | undefined): string[] {
@@ -310,18 +322,33 @@ export class RecapStore {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
-  lookup(generation: string, hostId: string, scope: RecapScope, query: string, limit: number, retentionDays: number, now: number) {
+  // Newest first. The oldest titles are dropped when the JSON array would exceed its limit.
+  recentTitles(hostId: string, projectId: string, retentionDays: number, now: number) {
+    const handle = this.access();
+    if (!handle) return [];
+    const titles = handle.db.prepare(`SELECT title FROM session_recaps WHERE host_id = ? AND scope_kind = 'project' AND scope_id = ? AND created_at_ms > ?
+      ORDER BY created_at_ms DESC, rowid DESC LIMIT 5`).all(hostId, projectId, now - retentionDays * DAY_MS)
+      .flatMap((row) => indexTitle(String(row.title)) ?? []);
+    while (JSON.stringify(titles).length > MAX_INDEX_CHARS) titles.pop();
+    return titles;
+  }
+
+  lookup(generation: string, hostId: string, scope: RecapScope, query: string, limit: number, retentionDays: number, now: number, usage?: UsageContext) {
     const handle = this.access();
     if (!handle || handle.generation !== generation) return [];
     const { db } = handle;
     db.exec("BEGIN");
     try {
       const filter = recapFtsFilter(query);
-      const rows = db.prepare(`SELECT id, scope_kind, scope_id, agent_id, title, summary, files, origin, created_at_ms
-        FROM session_recaps WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND created_at_ms > ?${filter.sql}
-        ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`)
-        .all(hostId, scope.kind, scope.id, now - retentionDays * DAY_MS, ...filter.params, limit);
+      const phrase = foldCase(query.normalize("NFKC").trim().replace(/\s+/g, " "));
+      const rows = db.prepare(`WITH found AS (
+          SELECT rowid, id, scope_kind, scope_id, agent_id, title, summary, files, origin, created_at_ms, id AS item_key,
+            ${phrase ? "smem_recap(smem_lower(title), smem_lower(summary), smem_lower(files), ?)" : "0"} AS keyword
+          FROM session_recaps WHERE host_id = ? AND scope_kind = ? AND scope_id = ? AND created_at_ms > ?${filter.sql}
+        ) ${selectFound("recap", Boolean(phrase), "created_at_ms DESC, rowid DESC")}`)
+        .all(...(phrase ? [phrase] : []), hostId, scope.kind, scope.id, now - retentionDays * DAY_MS, ...filter.params, ...(phrase ? [now - USED_WINDOW_MS] : []), limit);
       db.exec("COMMIT");
+      if (usage) handle.usage.record(usage, "recap", rows.map((row) => ({ key: String(row.id) })));
       return rows.map((row) => {
         const entry = toEntry(row);
         return {
@@ -375,6 +402,7 @@ export function registerRecaps(
   configPath: string,
   now: () => number = Date.now,
   deleteHelper?: (agentId: string) => Promise<void>,
+  onModelChange?: () => void,
 ) {
   const store = new RecapStore(access);
   const listeners = new Set<(settings: RecapSettings) => void>();
@@ -414,6 +442,7 @@ export function registerRecaps(
     const updated: RecapSettings = {
       enabled: changes.enabled ?? current.enabled,
       autoOnArchive: changes.autoOnArchive ?? current.autoOnArchive,
+      startupIndex: changes.startupIndex ?? current.startupIndex,
       retentionDays: changes.retentionDays ?? current.retentionDays,
       customModel: changes.customModel ?? current.customModel,
       provider: changes.provider ?? current.provider,
@@ -422,8 +451,8 @@ export function registerRecaps(
       thinkingOptionId: changes.thinkingOptionId ?? current.thinkingOptionId,
     };
     writeRuntimeConfig(configPath, { ...config, recaps: updated });
-    const modelKeys = ["customModel", "provider", "model", "disableThinking", "thinkingOptionId"] as const;
-    const modelChanged = modelKeys.some((key) => updated[key] !== current[key]);
+    const modelChanged = recapModelKeys.some((key) => updated[key] !== current[key]);
+    if (modelChanged) onModelChange?.();
     if (!updated.enabled || modelChanged) summarizer.cancelAll();
     if (!updated.enabled || !updated.autoOnArchive) summarizer.cancelArchived("Auto recap on archive was turned off.");
     else if (modelChanged) summarizer.cancelArchived("Recap model settings changed.");
@@ -574,7 +603,7 @@ export function registerRecaps(
 
   const lookup = defineAgentTool({
     name: "memory_recap_lookup",
-    description: "Search opt-in session recaps saved for the current project or workspace. Recaps are separate from standing preferences and are never injected automatically. Call only when past task context or prior decisions are needed. Omit query for recent recaps or pass a short keyword. Current code and user instructions take precedence.",
+    description: "Search opt-in session recaps saved for the current project or workspace. Recaps are separate from standing preferences. A new conversation gets nothing from them unless the user turned on a list of recent titles, which never includes summaries. Call only when past task context or prior decisions are needed. Omit query for recent recaps or pass a short keyword. Current code and user instructions take precedence.",
     input: recapLookupInput,
     async execute(input, { agent, paseo, signal }) {
       const empty = { structuredContent: { collection: "recaps", recaps: [] } };
@@ -585,7 +614,8 @@ export function registerRecaps(
       if (signal.aborted || !settings.enabled || !autoEligible(agent.provider, current)) return empty;
       const query = (input.query ?? "").trim();
       if (query && !safeRecapText(query)) return empty;
-      const recaps = store.lookup(generation, context.serverId, scopeOf(context), query, input.limit ?? 5, settings.retentionDays, now());
+      const usage = { hostId: context.serverId, agentId: agent.id, turnId: current.activeTurn?.turnId, now: now() };
+      const recaps = store.lookup(generation, context.serverId, scopeOf(context), query, input.limit ?? 5, settings.retentionDays, now(), usage);
       return { structuredContent: { collection: "recaps", recaps } };
     },
   });
@@ -624,5 +654,8 @@ export function registerRecaps(
     },
   });
 
-  return { lookup, save, readSettings: () => readRecapSettings(configPath), dispose: () => summarizer.dispose() };
+  return {
+    lookup, save, readSettings: () => readRecapSettings(configPath), runTask: summarizer.runTask, dispose: () => summarizer.dispose(),
+    recentTitles: (hostId: string, projectId: string) => store.recentTitles(hostId, projectId, readRecapSettings(configPath).retentionDays, now()),
+  };
 }

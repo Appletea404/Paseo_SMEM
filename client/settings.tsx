@@ -5,6 +5,8 @@ import type { z } from "zod";
 import { memoryCreate, memoryDelete, memoryEdit, memoryPin, memorySearch, memoryStatus, type StyleOverlap } from "../shared/contracts.ts";
 import { ActionButton, Badge, Banner, Disclosure, Divider, Field, font, KeyValueList, Row, Section, Segmented, SettingRow, SwitchRow } from "./controls.tsx";
 import { DatabaseSettings, type Language } from "./memory.tsx";
+import { ChatEditsSwitch } from "./memory-change.tsx";
+import { MemoryCleanupSection } from "./memory-cleanup.tsx";
 import { StyleRuleEditor } from "./style-rules.tsx";
 import { StyleComparison } from "./style-comparison.tsx";
 import { AgentSettings, SettingsFeedback } from "./agent-settings.tsx";
@@ -31,12 +33,12 @@ function memoryKey(generation: string, item: Managed) {
   return item.kind === "approved" ? `${generation}:approved:${item.id}:${item.sourceHash}` : `${generation}:auto:${item.rowid}:${item.sourceHash}`;
 }
 
-const guideKeys = ["kinds", "scope", "startup", "authority", "manage"] as const;
+const guideKeys = ["kinds", "scope", "startup", "titles", "authority", "manage", "changes", "cleanup", "usage"] as const;
 const scopeKinds: ScopeKind[] = ["host", "project", "workspace"];
 const successOutcomes = new Set<Outcome>(["updated", "restored", "deleted", "created", "pinned", "unpinned"]);
 
 const ko = {
-  sections: { title: "장기기억과 에이전트", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억" },
+  sections: { title: "장기기억과 에이전트", general: "연결 상태", database: "데이터베이스", create: "승인 기억 추가", manage: "기억 관리", guide: "사용 안내", automatic: "자동 기억", chat: "대화 중 관리" },
   pages: { rules: "저장 규칙", memories: "저장된 기억", recaps: "작업 요약", agents: "에이전트 연결", connection: "DB·안내" },
   connect: "기억을 저장하려면 먼저 ‘DB·안내’에서 데이터베이스를 열어 주세요.",
   paused: "자동 학습이 꺼져 있습니다. 규칙을 적용하려면 위에서 자동 학습을 켜 주세요.",
@@ -98,13 +100,17 @@ const ko = {
     kinds: { label: "기억 종류", text: "등록한 말머리 뒤에 짧은 지시를 한 줄로 적어 주세요. 정형 답변 스타일과 검증된 테스트 절차는 조건을 만족하면 자동 저장되며, 일반 작업·응답 선호는 AI가 문구를 정리해 대화창의 확인 카드로 제안합니다. 반복 요청은 저장 규칙에서 횟수와 처리 방식을 선택할 수 있습니다. 횟수는 원문 없이 해시로 집계합니다. 질문·일회성 요청·민감한 정보는 자동 저장에서 제외합니다." },
     scope: { label: "범위", text: "새 자동 기억은 이 호스트의 모든 프로젝트에서 공유합니다. ‘앞으로 이 프로젝트에서만’ 또는 ‘앞으로 이 워크스페이스에서만’으로 시작하면 해당 범위에만 저장합니다. 확인 카드에서도 범위를 선택할 수 있습니다. 같은 DB와 범위를 쓰는 사람에게 보이므로 민감한 정보는 입력하지 마세요." },
     startup: { label: "대화 시작과 재개", text: "자동 재사용을 켜면 시작 지시문을 지원하는 에이전트에 스타일 최대 5개와 작업 선호·절차 합계 최대 5개를 전달합니다. 같은 종류의 스타일은 워크스페이스, 프로젝트, 호스트 순으로 우선합니다. 새 대화에는 호스트에 고정한 승인 기억도 최대 5개 전달합니다. 고정 항목이 없으면 대화에서 승인한 최근 호스트 기억 중 800자 이하를 최대 5개 전달합니다. 하위 세션에는 자동 전달하지 않습니다." },
+    titles: { label: "최근 요약 제목", text: "‘작업 요약’ 탭에서 ‘새 대화에 최근 요약 제목 표시’를 켜면 프로젝트의 새 대화에 최근 작업 요약 제목을 최대 5개, 전체 400자(토큰 수가 아닌 글자 수) 이내로 전달합니다. 요약 본문은 전달하지 않습니다. 처음에는 꺼져 있습니다." },
     authority: { label: "권한", text: "기억은 참고 정보일 뿐 권한을 주지 않으며, 현재 요청과 프로젝트 지침이 항상 우선합니다." },
     manage: { label: "관리", text: "승인 기억의 추가·고정과 모든 기억의 수정·삭제는 이 화면에서 할 수 있으며, 이 화면에 접근할 수 있는 누구나 공유 기억을 바꿀 수 있습니다. 반복 요청 확인 카드는 대화창에서 문구를 고쳐 자동 기억으로 저장하거나 건너뛰거나 다시 묻지 않게 할 수 있습니다. 대화에서 승인한 기억은 수정하면 시작 전달에서 제외되지만, 이 화면에서 추가한 기억은 호스트 범위·800자 이하 조건을 유지하면 고정도 유지됩니다. 삭제해도 기존 승인 기록은 남고, 이미 진행 중인 대화에 전달된 내용은 회수되지 않으며, 삭제한 자동 기억은 같은 지시가 다시 나오면 재학습될 수 있습니다." },
+    changes: { label: "대화 중 수정·삭제", text: "‘저장 규칙’에서 켜면 저장된 기억을 수정하거나 삭제해 달라고 직접 요청했을 때 확인 카드가 나타납니다. 삭제는 활성 기억에서 항목을 제거한다는 뜻입니다. 대화 기록, 과거 승인 기록, 백업에 남은 내용이나 진행 중인 대화에 이미 전달된 내용은 지우지 않습니다." },
+    cleanup: { label: "기억 정리", text: "‘저장된 기억’에서 켜고 직접 시작합니다. 90일 넘게 쓰지 않은 기억은 이 호스트에서만 확인합니다. AI 실행용 프로젝트를 선택하면 해당 범위의 기억 원문(최대 60개)을 지정한 구독제 CLI로 보내 중복과 모순을 찾습니다. 민감정보로 보이는 항목, 스타일, 절차는 보내지 않습니다. 모든 제안은 하나씩 확인해야 적용됩니다." },
+    usage: { label: "사용량 집계", text: "에이전트가 검색해 받은 기억의 횟수와 마지막 사용 시각을 이 DB에만 기록합니다. 검색어는 저장하지 않습니다. 검색 순위와 미사용 기억 확인에 사용하며, 대화 시작 때 전달한 기억과 이 화면에서 본 기억은 세지 않습니다." },
   },
 };
 
 const en: typeof ko = {
-  sections: { title: "Memory & agents", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory" },
+  sections: { title: "Memory & agents", general: "Connection status", database: "Database", create: "Add approved memory", manage: "Manage memories", guide: "How it works", automatic: "Automatic memory", chat: "Managing in chat" },
   pages: { rules: "Rules", memories: "Memories", recaps: "Recaps", agents: "Agents", connection: "Setup & help" },
   connect: "Open a database in Setup & help to save memories.",
   paused: "Learning is off. Turn it on above to use these rules.",
@@ -166,8 +172,12 @@ const en: typeof ko = {
     kinds: { label: "Kinds", text: "Use a single line with a registered phrase to set a preference. Recognized response styles and verified test procedures can save automatically, while general standing preferences are refined into an editable confirmation card in chat before saving. Choose the threshold and action for repeated requests under Rules. Repetitions are counted by hash. Questions, one-off requests and sensitive information are excluded from automatic saving." },
     scope: { label: "Scope", text: "New automatic memories default to all projects on this host. Specify “in this project only” or “in this workspace only” after a phrase such as “From now on” to limit a memory. You can also choose a scope on confirmation cards. Keep sensitive information out of shared memories." },
     startup: { label: "Starting and resuming", text: "With reuse enabled, supported providers receive up to five styles and five preferences or procedures on each open. Workspace styles take precedence over project styles, then host defaults. New conversations also get up to five pinned host memories or, if none are pinned, up to five recent conversation-approved host memories of 800 characters or fewer. Child sessions receive neither automatically." },
+    titles: { label: "Recent recap titles", text: "Turn on “Show recent recap titles in new conversations” under Recaps to give new conversations in a project up to five recent recap titles, within 400 characters in total (characters, not tokens). Summaries are not included. Off by default." },
     authority: { label: "Authority", text: "Memories are reference information only and grant no permissions; the current request and project instructions always take precedence." },
     manage: { label: "Managing", text: "Adding and pinning approved memories and editing or deleting any memory happen on this screen, and anyone with access to it can change shared memories. Repeated-request confirmation cards in the conversation let you edit the wording and save it as an automatic memory, skip it or stop being asked. Editing a memory approved in a conversation removes it from startup, while a memory added here stays pinned as long as it remains a host memory of up to 800 characters. Deleting keeps existing approval records, does not withdraw what running conversations already received, and a deleted automatic memory can be learned again when the same directive appears." },
+    changes: { label: "Changes in chat", text: "Turn this on under Rules to get a confirmation card when you directly ask to change or delete a saved memory. Deleting removes the entry from active memories. It does not erase conversation history, past approval records, backups or text already sent to running conversations." },
+    cleanup: { label: "Memory cleanup", text: "Turn this on under Memories and start it yourself. Memories unused for over 90 days are found on this host only. If you choose a project for AI, the text of up to 60 memories in the scope is sent to your chosen subscription CLI to find duplicates and contradictions. Entries that look sensitive, styles and procedures are not sent. Every suggestion needs its own confirmation." },
+    usage: { label: "Usage counts", text: "This database records how often agents receive a memory from a search, and when they last did. Search terms are not stored. The counts affect search ranking and the check for unused memories. Memories sent at startup or viewed on this screen are not counted." },
   },
 };
 
@@ -470,6 +480,9 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </Section>
       {status && !status.autoMemory.learn && <Banner theme={theme} tone="warning" text={t.paused} />}
       <StyleRuleEditor theme={theme} compact={compact} language={language} />
+      <Section theme={theme} title={t.sections.chat}>
+        <ChatEditsSwitch theme={theme} compact={compact} language={language} />
+      </Section>
     </View>
     {page === "connection" && <>
       <Section theme={theme} title={t.sections.database}>
@@ -503,6 +516,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         {createNotice && banner(createNotice)}
       </SettingRow>
     </Section>}
+    <MemoryCleanupSection theme={theme} compact={compact} language={language} projects={directory.projects} workspaces={directory.workspaces} onChanged={reload} />
     <Section theme={theme} title={t.sections.manage}>
       <SettingRow key="kind" theme={theme} compact={compact} title={t.manage.kind}
         control={<Segmented<Kind> theme={theme} value={kind} disabled={busy} onChange={switchKind}

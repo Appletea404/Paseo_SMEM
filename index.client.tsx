@@ -2,10 +2,11 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { AttachAgentPill } from "./client/agent-picker.tsx";
 import { MemoryPanel } from "./client/memory.tsx";
+import { MemoryChangeCard } from "./client/memory-change.tsx";
 import { RecapPill } from "./client/recap-pill.tsx";
 import { MemorySettingsScreen } from "./client/settings.tsx";
 import { MemorySuggestionCard } from "./client/suggestion.tsx";
-import { autoMemorySaved, autoMemorySavedV1, memorySuggestionItem } from "./shared/contracts.ts";
+import { autoMemorySaved, autoMemorySavedV1, memoryChangeItem, memorySuggestionItem } from "./shared/contracts.ts";
 import { RECAP_REQUEST_PREFIX, recapSavedItem, recapSettings } from "./shared/recaps.ts";
 
 const savedLabel = "장기기억에 저장했습니다.";
@@ -65,5 +66,9 @@ export default function contribute(client: PluginClientContext) {
     </View>,
   });
   client.addTimelineRenderer({ ...memorySuggestionItem, Component: MemorySuggestionCard });
+  client.addTimelineRenderer({
+    ...memoryChangeItem,
+    Component: ({ theme, layout, item }) => <MemoryChangeCard theme={theme} compact={layout.compact} requestId={item.data.requestId} />,
+  });
   return () => {};
 }
